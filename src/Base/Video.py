@@ -1,8 +1,10 @@
 # src/Base/Video.py
 
 from pathlib import Path
-import cv2
+import cv2, yaml
 from .File import File as BaseFile
+import pandas as pd
+import numpy as np
 
 class Video: 
 
@@ -290,7 +292,7 @@ class Video:
         frame_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        fourcc = cv2.VideoWriter_fourcc(*"MP4V")
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
         out = cv2.VideoWriter(
             str(output_path), fourcc, fps, (frame_width, frame_height)
         )
