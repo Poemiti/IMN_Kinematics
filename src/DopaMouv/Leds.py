@@ -10,14 +10,15 @@ import operator
 
 class Leds(BaseLed): 
 
-    def __init__(self, video_path, label_studio_annotation, fig_output_path = None, csv_output_path = None):
+    def __init__(self, video_path, handedness, label_studio_annotation, fig_output_path = None, csv_output_path = None):
         super().__init__(video_path, label_studio_annotation, fig_output_path, csv_output_path)
 
-        self.task = self.define_task()
+        self.task = self.define_task(threshold=100, min_duration=4, long_duration=30)
 
         # cue S1: Left paw : LED 3
         # cue S2: Right paw: LED 2
-        self.task_pad = "LED_3" if self.task == "CueS1" else "LED_2"
+        # cue NoGo : no press
+        self.task_pad = "LED_3" if handedness == "Left" else "LED_2"
 
         self.time_pad_off = self.get_time_led_state(self.task_pad, "OFF", min_duration=10,  in_sec=True)
         self.time_laser_on = self.get_time_led_state("LED_4", "ON", in_sec=True, min_duration=1) # very short pulse
