@@ -7,7 +7,9 @@ from .File import File
 import pandas as pd
 from pathlib import Path
 from datetime import datetime
-
+from typing import get_type_hints
+from src.Base.Trajectory import BodypartStatus
+from src.Base.Outcome import Outcome
 
 class Trial(BaseTrial):
     STAGES = ("clip_openable", "task") # order is important, all done in "build_metadata"
@@ -19,7 +21,8 @@ class Trial(BaseTrial):
         "protocol", "pulse_type", "pulse_num", "pulse_freq",  
         "session", "subsession", "laser_state",
         "time_pad_off", "time_laser_on", "time_reward", 
-        "group", "trial_outcomes", "task",
+        "group", "trial_outcomes", "task", "camera_shift", "tracking_success", 
+        "labelstudio_annot"
     )
 
     SCALAR_METRICS = (
@@ -32,7 +35,7 @@ class Trial(BaseTrial):
         "frame_width_cm", "cm_per_pixel", "frame_width_px", 
 
         # computed after prediction and metadata_building
-        "pred_path", "clean_pred_path", "trajectories", "labelstudio_annot"
+        "pred_path", "clean_pred_path", "trajs_success", 
     )
 
     YAML_FIELDS = tuple(f for f in FIELDS)
@@ -58,7 +61,7 @@ class Trial(BaseTrial):
         self.protocol: str = self.file.protocol
         self.pulse_type: str = self.file.pulse_type 
         self.pulse_num: str = self.file.pulse_num    
-        self.pulse_frec: str = self.file.pulse_frec    
+        self.pulse_freq: str = self.file.pulse_freq    
         self.session: str = self.file.session
         self.subsession: str = self.file.subsession
 
@@ -82,10 +85,12 @@ class Trial(BaseTrial):
         self.clean_pred_path: Path = self.pred_path.parent / f"clean_{self.pred_path.stem}.csv" if self.pred_path else None
 
         # set after preprocessing + validation
-        self.trajectories: dict[str, dict] = {}
+        self.camera_shift: tuple[float] = None
+        self.trajs_success: dict[str, dict] = {}
+        self.tracking_success: bool = None
         
     def bodypart_valid(self, bodypart: str) -> bool:
-            traj = self.trajectories.get(bodypart)
+            traj = self.trajs_success.get(bodypart)
             return self.is_valid() and traj is not None and traj.is_valid()
             
     
@@ -117,11 +122,14 @@ class Trial(BaseTrial):
         ))
 
 
-    def set_task_success(self, laser_duration: int) : 
+    def set_task_success(self) : 
         """Set if the rat did the correct task
         A correct task is when the rat lift the paw associated with the task.
         Unsuccessful is when the paw we're looking at has not been lift in time"""
-        if self.task == "noCue": 
+        if self.time_pad_off is None:
+            self.set_success(stage="task", success=False, reason = "Rejected, no pad off")
+
+        elif self.task == "NoCue": 
             self.set_success(stage="task", success=False, reason = "Rejected, no cue detected")
 
         elif self.task is None: 
@@ -130,3 +138,10 @@ class Trial(BaseTrial):
         else : 
             self.set_success(stage="task", success=True, reason = "Successful, paw lifted")
 
+
+    def is_valid(self): 
+        """A valid trial must pass those criteria:  
+        - trial_outcome must all be valid (super.is_valid)
+        - a pad off must have been measured"""
+
+        return super().is_valid(None) and self.time_pad_off is not None
