@@ -1,6 +1,7 @@
 # src/Base/TrialGroup.py
 
 from .Trial import Trial as BaseTrial
+from .Trajectory import DLCTracking
 import joblib, os, shutil
 from pathlib import Path
 import pandas as pd
@@ -37,6 +38,7 @@ class TrialGroup:
         self.trials: list[BaseTrial] = None
 
         self._trial_success_df = None
+        self._tracking_success_df = None
         self._bodypart_success_df = None
         self._scalar_df = None
         self._kinematics_df = None
@@ -51,9 +53,6 @@ class TrialGroup:
             return
         self.keep_joblib = []
         self.trials = self._filter_joblib()
-
-        print(f"--> {len(self.keep_joblib)}/{len(self.filenames)} FILES LOADED")
-        print(f"--> {len(self.trials)} trials")
 
 
     def _filter_joblib(self) -> list[dict]:
@@ -122,6 +121,64 @@ class TrialGroup:
     ####################### data preprocess before plotting #############################
 
 
+    def build_df(self, output_dir: Path, kind: str) -> pd.DataFrame:
+        """
+        Build a dataframe of all valid trials, or load it if already saved.
+            - trial_success
+            - tracking_success
+            - bodypart_success
+            - behavior
+            - kinematics
+            - scalar
+        """
+        # Map each kind to the method (NO parentheses -> nothing is executed here)
+        builders = {
+            "trial_success": self.trial_success_df,
+            "bodypart_success": self.bodypart_success_df,
+            "tracking_success": self.tracking_success_df,
+            "behavior": self.behavior_df,
+            "kinematics": self.kinematics_df,
+            "scalar": self.scalar_df,
+        }
+
+        if kind not in builders:
+            raise ValueError(f"Unknown kind '{kind}'. Choose from {list(builders)}")
+
+        output_dir = Path(output_dir)
+        output_path = output_dir / f"{kind}.csv"
+
+        # If it exists, load it
+        if output_path.exists():
+            print(f"\n'{kind}' already exist: '{output_path}'")
+            print("Loading...")
+
+            if kind in ["kinematics", "scalar"]: 
+                df = pd.read_csv(output_path, header=[0, 1])
+            else : 
+                df = pd.read_csv(output_path)
+
+            setattr(self, f"_{kind}_df", df)
+            return df
+
+        # or compute it
+        print(f"\nComputing '{kind}'")
+        self.load_trials()
+        df = builders[kind]()
+        df.to_csv(output_path, index=False)
+        setattr(self, f"_{kind}_df", df)
+
+        # Backup
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_dir = output_dir / "backup"
+        backup_dir.mkdir(exist_ok=True)
+        backup = backup_dir / f"{kind}_{stamp}.csv"
+        df.to_csv(backup, index=False)
+
+        print(f"\nSaved '{kind}': {output_path}\nbackup: {backup}")
+        return df
+
+
+
     def extract_bodypart_data(self, df: pd.MultiIndex, bodypart) -> pd.DataFrame: 
         """Take a Multindex and return a clean dataframe for the specified bodypart"""
         if bodypart not in df.columns.get_level_values(0):
@@ -144,13 +201,24 @@ class TrialGroup:
 
         for trial in self.trials:
 
+            if trial.tracking_success is not None: 
+                tracking_success = trial.tracking_success["validation"].success
+                tracking_reason = trial.tracking_success["validation"].reason
+            else : 
+                tracking_success = False
+                tracking_reason = "No prediction"
+
             for stage, outcome in trial.trial_outcomes.items():
                 records.append(trial.identity() | {
                         "stage": stage,
                         "success": outcome.success,
                         "reason": outcome.reason,
                         "is_valid": "valid" if trial.is_valid() else "not_valid",
-                        "failing_step": trial.failure()                        
+                        "failing_step": trial.failure(), 
+                        "reward" : "rewarded" if trial.time_reward is not None else "no reward", 
+                        "pad_off": "pad off" if trial.time_pad_off is not None else "no pad off", 
+                        "tracking_success": "track\nsuccessful" if tracking_success else "track\nreject", 
+                        "tracking_reason" : tracking_reason,
                         })
 
         res = pd.DataFrame(records)
@@ -167,7 +235,8 @@ class TrialGroup:
 
         records = []
         for trial in self.trials:
-            for bodypart, stat in trial.trajectories.items():
+
+            for bodypart, stat in trial.trajs_success.items():
                     for stage, outcome in stat["stage_outcomes"].items():
 
                         records.append(trial.identity() | {
@@ -175,6 +244,12 @@ class TrialGroup:
                             "stage": stage,
                             "success": outcome["success"],
                             "reason": outcome["reason"],
+                            "state": stat["state"],
+                            "n_raw_outlier": stat["n_raw_outlier"],
+                            "n_inter_nan": stat["n_inter_nan"],
+                            "longest_cons_outlier": stat["longest_cons_outlier"], 
+                            "longest_cons_nan": stat["longest_cons_nan"],
+                            "is_valid": stat["is_valid"], 
                         })
 
         res = pd.DataFrame(records)
@@ -183,19 +258,60 @@ class TrialGroup:
         return res
 
 
+    def tracking_success_df(self) -> pd.DataFrame:
+        """One row per (trial, bodypart, stage) — for per-bodypart QC figures."""
+
+        if self._tracking_success_df is not None:
+            return self._tracking_success_df
+
+        records = []
+        for trial in self.trials:
+            if trial.tracking_success is None : 
+                continue
+
+            for stage, outcome in trial.tracking_success.items():
+                        records.append(trial.identity() | {
+                            "stage": stage,
+                            "success": outcome["success"],
+                            "reason": outcome["reason"],
+                        })
+
+        res = pd.DataFrame(records)
+
+        if len(res[res["reason"] == "not_run"]) == len(res[res["stage"] == "validation"]):
+            print("Validation has not been done, removed")
+            res = res[res["reason"] != "not_run"]
+
+        self._tracking_success_df = res
+            
+        return res
+
+
+
+    def load_valid_tracking(self, trial, bodyparts, only_valid=True): 
+        tracking = DLCTracking(path=trial.clean_pred_path,
+                                view=trial.camera_view, 
+                                bodyparts=bodyparts,
+                                time_pad_off=trial.time_pad_off,
+                                cm_per_pixel=trial.cm_per_pixel,
+                                status=trial.trajs_success, 
+                                outcomes=trial.tracking_success)
+        return tracking.load(only_valid=only_valid)
+
     ####################### plotting ###################################################
 
 
 
     def _countplot_success_rate(self, df, col, save_as, show: bool = False,):
-        """Display success rate and failure reasons per stage, and save the report."""
+        """Display success rate and failure reasons per stage, and save the report.
+        y='reason', row='stage'"""
 
         g = sns.catplot(
             data=df, kind="count",
             y="reason",
             row="stage", col=col,
             hue="success", palette=BOOL_PALETTE,
-            sharey=False, height=4, aspect=3,
+            sharey=False, # height=4, aspect=3,
         )
 
         # add count on bars
@@ -206,6 +322,9 @@ class TrialGroup:
         # g.set_xticklabels(rotation=45, ha="right")
         g.set_axis_labels("Number of trials", "")
         g.set_titles(row_template="{row_name}")
+        if col: 
+            g.set_titles(col_template="{col_name}")
+
         g.figure.suptitle(f"Success rate by stage - n_trials: {len(df['name'].unique())}\n{self.group_name}")
         g.figure.subplots_adjust(top=0.90)
 
@@ -274,24 +393,20 @@ class TrialGroup:
 
 
 
-
-    def sunburst_metadata(self, output_dir: Path, title: str,
-                        subfig_group: str = None,
-                        groups: list[str] = ["subject", "view"],
-                        show_total: bool = True):
-        """Generate a sunburst figure in the order of the groups given. 
-        If a subfig_group is given, it will split into has many sunburst as they are subfig.
-        The outpath will follow the groups order."""
+    def sunburst(self, data, output_dir: Path, title: str,
+            subfig_group: str = None,
+            groups: list[str] = ["subject", "view"], rm_duplicate: bool=True,
+            show_total: bool = True) : 
         import plotly.express as px
         from plotly.subplots import make_subplots
 
-        data = self.trial_success_df()
-        data = data.drop_duplicates(subset="name", keep="first")
 
         filename = "_".join(groups)
         if subfig_group: 
             filename = subfig_group.upper() + "_" + filename
         save_as = output_dir / filename 
+        print(save_as)
+
 
         # ---------------- CASE 1: no subfig_groups
 
@@ -307,6 +422,7 @@ class TrialGroup:
                 counts,
                 path=groups,
                 values="count",
+                color=groups[0],
                 color_discrete_sequence=px.colors.qualitative.D3   
             )
 
@@ -319,7 +435,6 @@ class TrialGroup:
             )
 
             fig.write_html(str(save_as.with_suffix(".html")))
-            fig.show()
             return
 
         # ---------------- CASE 2: subfig_groups
@@ -366,5 +481,20 @@ class TrialGroup:
 
         fig.update_layout(title=title)
 
-        fig.write_html(str(save_as.with_suffix(".html")), openauto=True)
-        fig.show()
+        fig.write_html(str(save_as.with_suffix(".html")))
+
+
+    def sunburst_metadata(self, output_dir: Path, title: str,
+                        subfig_group: str = None,
+                        groups: list[str] = ["subject", "view"], rm_duplicate: bool=True,
+                        show_total: bool = True):
+        """Generate a sunburst figure in the order of the groups given. 
+        If a subfig_group is given, it will split into has many sunburst as they are subfig.
+        The outpath will follow the groups order."""
+
+        data = self.trial_success_df()
+        if rm_duplicate :
+            data = data.drop_duplicates(subset="name", keep="first")
+
+        return self.sunburst(data, output_dir, title, subfig_group, groups, rm_duplicate, show_total)
+
