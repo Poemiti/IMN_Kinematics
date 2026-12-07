@@ -2,12 +2,13 @@
 
 
 from pathlib import Path
-import yaml, os
+import yaml, os, numpy as np
 import pandas as pd
 from datetime import date, datetime
 from typing import get_type_hints
 
 from src.Base.Outcome import Outcome
+from src.Base.Trajectory import BodypartStatus
 
 try:
     from yaml import CSafeDumper as SafeDumper
@@ -45,10 +46,13 @@ class Trial:
         """Native objects, untouched — used for joblib (object identity preserved)."""
         return {f: getattr(self, f, None) for f in self.FIELDS}
 
-    def from_dict(self, data: dict):
-        types = get_type_hints(self.__class__)
+    @classmethod
+    def from_dict(cls, data: dict) -> "Trial":
+        instance = cls(clip_path=data["clip_path"])
+        types = get_type_hints(instance.__class__)
 
-        for f in self.YAML_FIELDS:
+
+        for f in cls.YAML_FIELDS:
 
             if f in data:
                 value = data[f]
@@ -56,20 +60,31 @@ class Trial:
 
                 if value is not None:
 
-                    if f=="trial_outcomes": 
+                    if f=="trial_outcomes" or f=="tracking_success": 
                         value = {
                                 name: Outcome(stage=name, order=out["order"], success=out["success"], reason=out["reason"]) 
                                 for name, out in value.items()
                             }
 
-                    elif field_type is Path:
+                    elif f=="trajs_success" and value != {} : 
+                        value = {bp : BodypartStatus.from_dict(stat) for bp, stat in value.items()}
+
+                    elif field_type is Path or "path" in f:
                         value = Path(value)
 
-                    elif field_type is datetime:
+                    elif field_type is datetime or "date" in f:
                         value = datetime.fromisoformat(value)
 
-                setattr(self, f, value)
-        return self
+                setattr(instance, f, value)
+        return instance
+
+    @classmethod
+    def load_yaml(self, path=None) -> "Trial":
+        path = path or self.yaml_path
+        with open(path, "r") as f:
+            data = yaml.safe_load(f)
+        return self.from_dict(data)
+
 
     @staticmethod
     def _serialize_value(value):
@@ -82,8 +97,10 @@ class Trial:
             return {k: Trial._serialize_value(v) for k, v in value.items()}
         if isinstance(value, (list, tuple)):
             return [Trial._serialize_value(v) for v in value]
-        if hasattr(value, "to_dict"):          # e.g. a Trajectory-like object
-            return value.to_dict()
+        if hasattr(value, "to_dict"):
+            return  {k: Trial._serialize_value(v) for k, v in value.to_dict().items()}
+        if isinstance(value, np.generic):  # Convert NumPy scalar types to native Python types
+            return value.item()
         return value
 
     def to_yaml_dict(self) -> dict:
@@ -112,12 +129,6 @@ class Trial:
             os.replace(tmp, path)
         finally:
             tmp.unlink(missing_ok=True)   
-
-    def load_yaml(self, path=None):
-        path = path or self.yaml_path
-        with open(path, "r") as f:
-            data = yaml.safe_load(f)
-        return self.from_dict(data)
 
     # methods related to success of trials
 
