@@ -34,9 +34,8 @@ class TrajectoryDLC(BaseTrajectory):
                 view: str,
                 bodypart: str,
                 cm_per_pixel: float,
-                time_pad_off: float,
-                shift: tuple[float],):
-        super().__init__(coords, view, bodypart, cm_per_pixel, time_pad_off, shift, 
+                time_pad_off: float):
+        super().__init__(coords, view, bodypart, cm_per_pixel, time_pad_off, 
                          cfg["fps"], cfg["frame_height_px"], cfg["frame_width_px"])
 
         # some constants from cfg
@@ -134,15 +133,15 @@ class DLCTracking(BaseDLCTracking):
                  bodyparts: list[str], 
                  cm_per_pixel: float, 
                  time_pad_off: float, 
-                 shift: tuple[float, float], 
-                 status: dict | None = None):
+                 status: dict | None = None, 
+                 outcomes: dict[str, dict] | None = None,):
         
-        super().__init__(path, view, bodyparts, cm_per_pixel, time_pad_off, shift, status, 
+        super().__init__(path, view, bodyparts, cm_per_pixel, time_pad_off, status, outcomes, None,
                          cfg["fps"], cfg["frame_height_px"], cfg["frame_width_px"])
 
         # some constants from cfg
         self.dt = 1 / cfg["fps"]
-        random_traj = TrajectoryDLC(pd.DataFrame({"t": [0, 0], "x": [0, 0], "y": [0, 0]}), view, bodyparts[0], cm_per_pixel, time_pad_off, shift)
+        random_traj = TrajectoryDLC(pd.DataFrame({"t": [0, 0], "x": [0, 0], "y": [0, 0]}), view, bodyparts[0], cm_per_pixel, time_pad_off)
         self.LEVER_POS = random_traj._point_to_scaled_cartesian(cfg["lever_position"][0], cfg["lever_position"][1])
         self.PAD_POS = random_traj._point_to_scaled_cartesian(cfg["pad_position"][0], cfg["pad_position"][0])
         self.FRAME_WIDTH_CM =  cfg["frame_width_px"] * self.cm_per_pixel
@@ -165,7 +164,7 @@ class DLCTracking(BaseDLCTracking):
             return None
 
         self.coords_set = {bp: self.trajectory_cls(df[bp].reset_index(), self.view,
-                                             bp, self.cm_per_pixel, self.time_pad_off, self.shift,) 
+                                             bp, self.cm_per_pixel, self.time_pad_off,) 
                                              for bp in bps}
 
         for bp, stat in self.status.items(): 

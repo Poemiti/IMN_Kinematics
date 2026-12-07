@@ -21,7 +21,7 @@ import numpy as np
 
 import src.utils as u
 import src.Base.gui.database_filter as Data_filter
-import src.Base.gui.preprocess_validator as Validator
+import src.Base.gui.clip_validator as Validator
 import matplotlib.pyplot as plt
 
 # nohup python3 -u main.py > main.out &
@@ -110,7 +110,6 @@ class Project(BaseProject):
 
 
     def build_metadata(self):
-        self.trialgroup.load_trials()
         print(f"""
         =============== Build Metadata ===============
         Project name: {self.name}
@@ -119,19 +118,67 @@ class Project(BaseProject):
 
         joblib_files = list(self.paths.trials_metadata.glob("*.joblib"))
         print(f"{len(joblib_files)} joblib metadata files ({self.paths.trials_metadata})")
-        res = input("Overwrite (o), update (u) or quit (q) ? : ").strip().lower()
 
-        if res in ("o", ""):
+        # self._run_metadata(update=False)
+
+        text = ("\nAvailable options:\n"
+                "  0 : test LabelStudio LED detection (Results stored in raw/LED_check)\n"
+                "  1 : Overwrite from scratch (recompute LEDs info - can be long)\n"
+                "  2 : Update from yamls files\n"
+                "  3 : Update from joblibs backup files\n"
+                "  q : Quit\n"
+                "Option selected: ")
+        res = input(text).strip().lower()
+
+        if res in ("0", ""):
+            return self._test_LEDs_detection()
+        if res in ("1", ""):
             return self._run_metadata(update=False)
-        if res == "u":
+        if res == "2":
             return self._run_metadata(update=True)
+        # if res == "3":
+        #     return self._recover_joblib_backups()
         if res == "q":
             print("\nQuit !\n")
             sys.exit()
         raise ValueError(f"'{res}' is not valid, must be 'y', 'n' or 'q'")
 
 
-    def _process_clip(self, clip_path, update: bool, shift_ctx: dict) -> Trial:
+
+
+    @process_time
+    def _test_LEDs_detection(self): 
+
+        output_dir = u.make_dir(self.paths.raw / "LED_check")
+        clip_paths: list[str] = list(Data_filter.load_database(File, self.paths.raw, self.paths.database, "*.mp4")["filename"])
+
+        sessions = set()
+
+        for clip_path in tqdm(clip_paths, desc="Checking LEDs detection"):
+
+            trial = Trial(clip_path)
+            session_name = f"{trial.subject}_{trial.date.isoformat()}"
+
+            if session_name in sessions : 
+                continue
+
+            sessions.add(session_name)
+
+            rule_key = {
+                "view": trial.camera_view,
+                "month": trial.file.date.month,
+                "laser_type": trial.laser_type,
+            }
+            annotation = u.match_rule(rule_key, self.annotation_rules)
+            print(rule_key, " --> " , annotation)
+
+            Leds(video_path=clip_path, label_studio_annotation=annotation, 
+                fig_output_path=output_dir / f'{session_name}_{annotation}.html', 
+                # csv_output_path=output_dir / f'{session_name}_{annotation}_luminosity.csv'
+                )
+            
+
+    def _process_clip(self, clip_path, update: bool) -> Trial:
         trial = Trial(clip_path=clip_path)
         previous = None
 
@@ -193,8 +240,6 @@ class Project(BaseProject):
         trial.set_mvt_type(self.subject_info[trial.subject]["hemi"])
         trial.set_group()
 
-        self._add_camera_shift(trial, update, shift_ctx, save_superimposed=True)
-
         pred_path = trial.file.path.parent / f"pred_results_{trial.name}.csv"
         if pred_path.exists():
             trial.update(pred_path=str(pred_path))
@@ -202,57 +247,9 @@ class Project(BaseProject):
         return trial
 
 
-    def _add_camera_shift(self, trial, update, ctx, save_superimposed: bool = False):
-
-        def read_shift_dict(shift_dict): 
-            shift_meta = {"date": trial.date.isoformat(), "subject": trial.subject, "view": trial.camera_view} 
-            shift = u.match_rule(shift_meta, shift_dict)
-            dx, dy = shift["dx"], shift["dy"]
-            return dx, dy
-              
-        if update: 
-            dx, dy = read_shift_dict(self.camera_shift_rules)
-
-        else: 
-            tag = f"{trial.subject}_{trial.camera_view}_{trial.date.isoformat()}"
-            base = u.make_path(ctx["raw_frames_dir"], tag)
-            frame_num = 5
-            frame_path = f"{base}_{frame_num}.png"
-
-            if frame_path in ctx["frame_paths_list"] :
-                dx, dy = read_shift_dict(ctx)
-
-            else :
-                clip = Video(trial.clip_path)
-                clip.extract_frames(frame_range=[frame_num], output_base=base)
-                dx, dy = clip.compute_camera_shift(view=trial.camera_view,
-                    ref_path=ctx["ref_path"], img_path=frame_path,
-                    save_as=ctx["superimpose_dir"] / f"{tag}.png" if save_superimposed else None,
-                )
-                dx, dy = dx.round(3).item(), dy.round(3).item()
-
-                ctx["rules"].append({
-                            "when": {"date": trial.date.isoformat(), "subject": trial.subject, "view": trial.camera_view},
-                            "value": {"dx": dx, "dy": dy},
-                        })
-
-                ctx["frame_paths_list"].append(frame_path)
-
-        trial.update(camera_shift=(dx, dy))
-
-
 
     @process_time
     def _run_metadata(self, update: bool):
-        shift_dir = u.make_dir(self.paths.data_root / "camera_shift")
-        ctx = {
-            "raw_frames_dir": u.make_dir(shift_dir / "raw_frames"),
-            "superimpose_dir": u.make_dir(shift_dir / "superimposed"),
-            "ref_path": self.project_info["shift_ref"],
-            "rules": [],
-            "frame_paths_list": [],
-        }
-
         if update:
             clip_paths = list(self.paths.raw.rglob("*.mp4"))
         else:
@@ -263,7 +260,7 @@ class Project(BaseProject):
 
         for clip_path in tqdm(clip_paths, desc="Metadata update" if update else "Metadata init"):
             try:
-                trial = self._process_clip(clip_path, update, ctx)
+                trial = self._process_clip(clip_path, update)
                 trial.to_yaml_dict()                   # strict check, nothing written yet
             except Exception as e:
                 errors[str(clip_path)] = {
@@ -374,6 +371,7 @@ class Project(BaseProject):
         DIST_THRESH = self.project_info["distance_thresh"]
         GAP = self.project_info["gap_scale"]
         BODYPARTS = self.project_info["bodyparts"]
+        REF_COORDS = self.project_info["ref_position_px"]
 
         preprocess_data = []
 
@@ -385,10 +383,9 @@ class Project(BaseProject):
                                         view=trial.camera_view, 
                                         bodyparts=BODYPARTS,
                                         time_pad_off=trial.time_pad_off,
-                                        cm_per_pixel=trial.cm_per_pixel,
-                                        shift=trial.camera_shift)
+                                        cm_per_pixel=trial.cm_per_pixel)
 
-            raw_coords_df, outlier_results, interpolation_results = tracking.preprocess(DIST_THRESH, GAP, "spline", 5)
+            shift, raw_coords_df, outlier_results, interpolation_results = tracking.preprocess(REF_COORDS, DIST_THRESH, GAP, "spline", 5)
 
             # set outlier stage outcome 
             for bp in BODYPARTS: 
@@ -435,13 +432,14 @@ class Project(BaseProject):
                                         raw_coords=raw_coords, raw_dist=outlier_traj["local_dists"],
                                         local_thresholds=outlier_traj["local_thresh"],
                                         time_pad_off=trial.time_pad_off,
-                                        title=f"{trial.group}\nn_out: {n_raw_outliers}|{n_interpolated_outliers} - shift: {trial.camera_shift}",
+                                        title=f"{trial.group}\nn_out: {n_raw_outliers}|{n_interpolated_outliers}",
                                         save_as=save_as,
                                     )
 
             # saving for each trial
             tracking.save_csv(trial.clean_pred_path)        
-            trial.update(trajectories = tracking.status_to_dict())
+            trial.update(trajectories = tracking.status_to_dict(), 
+                         camera_shift=shift)
             trial.save_yaml()
                         
         #  backup, save joblib
@@ -486,7 +484,7 @@ class Project(BaseProject):
             elif res == "c": 
                 print("Re-computing validation")
                 print("\n-->", len(list(interpolation_dir.iterdir())), "FILES TO VALIDATE")
-                trial_states: dict = Validator.load_preprocess_validator(interpolation_dir)
+                trial_states: dict = Validator.load_clip_validator(interpolation_dir)
 
                 # save validation state
                 stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -527,7 +525,6 @@ class Project(BaseProject):
                                         bodyparts=BODYPARTS,
                                         time_pad_off=trial.time_pad_off,
                                         cm_per_pixel=trial.cm_per_pixel,
-                                        shift=trial.camera_shift,
                                         status=trial.trajectories)
 
             for bp in BODYPARTS: 

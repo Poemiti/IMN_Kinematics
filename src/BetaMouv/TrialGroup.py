@@ -74,6 +74,7 @@ class TrialGroup(BaseTrialGroup):
         """
         Build a dataframe of all valid trials, or load it if already saved.
             - trial_success
+            - 
             - bodypart_success
             - behavior
             - kinematics
@@ -155,18 +156,6 @@ class TrialGroup(BaseTrialGroup):
             ]
             
         return df
-
-    
-    def extract_bodypart_data(self, df: pd.MultiIndex, bodypart) -> pd.DataFrame: 
-        """Take a Multindex and return a clean dataframe for the specified bodypart"""
-        if bodypart not in df.columns.get_level_values(0):
-            raise KeyError(f"Body part '{bodypart}' not found in DataFrame")
-        
-        bodypart_data = df[bodypart]
-        mask = bodypart_data.notna().all(axis=1)
-
-        return pd.concat([df["trial"], bodypart_data], axis=1).loc[mask]
-
 
 
     def scalar_df(self) -> pd.DataFrame:
@@ -309,16 +298,6 @@ class TrialGroup(BaseTrialGroup):
 
         return self._behavior_df
 
-
-    def load_valid_tracking(self, trial, bodyparts, only_valid=True): 
-        tracking = DLCTracking(path=trial.clean_pred_path,
-                                view=trial.camera_view, 
-                                bodyparts=bodyparts,
-                                time_pad_off=trial.time_pad_off,
-                                cm_per_pixel=trial.cm_per_pixel,
-                                shift=trial.camera_shift, 
-                                status=trial.trajectories)
-        return tracking.load(only_valid=only_valid)
 
     
 
