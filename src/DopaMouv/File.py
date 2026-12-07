@@ -25,7 +25,7 @@ class File(BaseFile):
         self.handedness = trial_metadata["handedness"]
         self.pulse_type = trial_metadata["pulse_type"]
         self.pulse_num = int(trial_metadata["pulse_num"]) if trial_metadata["pulse_num"] != "Unknown" else "Unknown"
-        self.pulse_frec = trial_metadata["pulse_frec"]
+        self.pulse_freq = trial_metadata["pulse_freq"]
         self.session = trial_metadata["session"]
         self.subsession = trial_metadata["subsession"]
 
@@ -39,7 +39,7 @@ class File(BaseFile):
         meta = [
             self.subject, self.handedness, date, self.condition,
             self.cue_condition, self.cue_type,  self.laser_test,self.protocol, 
-            f"{self.pulse_type}", f"{str(self.pulse_num)}p", self.pulse_frec,
+            f"{self.pulse_type}", f"{str(self.pulse_num)}p", self.pulse_freq,
             self.camera_view, self.session, self.subsession
         ]
         return "_".join(meta)
@@ -56,12 +56,12 @@ class File(BaseFile):
                 "condition": r"(Chrimson|Control|Jaw)",
                 "cue_condition": r"(NoNoGo|NoGo)",
                 "cue_type": r"S\d",
-                "laser_test": r"(Cuedriven|NoStimLaser|opto_LaserTest|Selfpaced_stim)",
+                "laser_test": r"(Cuedriven|CueDriven|NoStimLaser|opto_LaserTest|Selfpaced_stim)",
                 "protocol": r"opto_[^/_]+_\d+%",
                 "handedness": r"(Left|Righthand|Ambi)",
                 "pulse_type": r"Stop|FULL",
                 "pulse_num": r"\d+(?=p)",
-                "pulse_frec": r"\d+Hz",
+                "pulse_freq": r"\d+Hz",
                 "camera_view": r"(RightCam|LeftCam)",
                 "date": r"(?<!\d)20\d{6}(?!\d)",
                 "clip": r"clip_(\d+)",
@@ -87,10 +87,13 @@ class File(BaseFile):
         if result["laser_test"] == "NoStimLaser": 
             result["pulse_type"] = "NoPulse"
             result["pulse_num"] = "0"
-            result["pulse_frec"] = "0Hz"
+            result["pulse_freq"] = "0Hz"
 
         if result["subsession"] == "Unknown": 
             result["subsession"] = "s1"
+
+        if result["laser_test"].lower() == "cuedriven": 
+            result["laser_test"] = "Cuedriven"
 
         return result
 
