@@ -45,45 +45,13 @@ class Behavior:
         self.FRAME_HEIGHT_CM =  cfg["frame_height_px"] * self.cm_per_pixel
 
         # features building
-        hand_bodyparts = [
+        self.hand_bodyparts = [
                 "Hand_base", "Base_finger_2", "Base_finger_3",
                 "Phalanx_1_finger_2", "Phalanx_1_finger_3",
                 "finger_1", "finger_2", "finger_3", "soft_pad",
             ]
         
-        self.centroid = Trajectory(self.compute_centroid(hand_bodyparts))
-        self.features = self.compute_centroid(hand_bodyparts)              # initilisation with centroid
-        self.features["centroid_direction"] = self.centroid.angle()
-        self.features["centroid_velocity"] = self.centroid.instant_velocity()
-        self.features["centroid_speed"] = self.centroid.instant_speed()
-        self.features["centroid_acc"] = self.centroid.signed_acceleration()
-        self.features["centroid_jerk"] = self.centroid.signed_jerk()
-        # self.features["centroid_velocity_peak"] = self.centroid.signed_acceleration() # TODO
-
-        # distances
-        self.features["f2_sp_distance"] = self.bodypart_distance(bp1="finger_2", bp2="soft_pad")
-        self.features["BackPad_f3_distance"] = self.bodypart_distance(bp1="Back_PAD_corner", bp2="finger_3")
-        self.features["lever_f3_dist"] = self.bodypart_distance(bp1="Lever_corner", bp2="finger_3")
-
-        # angles
-        self.features["f2_sp_angle"] = self.bodypart_angle(bp1="soft_pad", bp2="finger_2")
-        self.features["lever_angle"] = self.bodypart_angle(bp1="Lever_corner", bp2="Lever_base")
-        self.features["lever_direction"] = self.coords_set["Lever_corner"].angle()
-
-        # others
-        self.features["lever_velocity"] = self.coords_set["Lever_corner"].instant_velocity()
-        self.features["aperture_area"] = (self.bodyparts_area(["finger_3", "Phalanx_1_finger_3", "Base_finger_3", "Hand_base", "Base_finger_2", "Phalanx_1_finger_2", "finger_2"])
-                                        +
-                                        self.bodyparts_area(["soft_pad", "Hand_base", "Base_finger_2", "Phalanx_1_finger_2", "finger_2"]))
-        
-        self.features["f2_extension"] = (self.bodypart_distance("Base_finger_2", "finger_2") /
-                                        (self.bodypart_distance("finger_2", "Phalanx_1_finger_2") 
-                                        + self.bodypart_distance("Base_finger_2", "Phalanx_1_finger_2") )
-                                        )
-        self.features["f3_extension"] = (self.bodypart_distance("Base_finger_3", "finger_3") /
-                                        (self.bodypart_distance("finger_3", "Phalanx_1_finger_3") 
-                                        + self.bodypart_distance("Base_finger_3", "Phalanx_1_finger_3") )
-                                        )
+        self.centroid = Trajectory(self.compute_centroid(self.hand_bodyparts))
         
         # spatial zones based on centroid position 
         self.lever_right = 40 * self.cm_per_pixel
@@ -119,9 +87,47 @@ class Behavior:
                     "green"
                 ),
             }
+
+
+    def compute_features(self): 
+
+        self.features = self.compute_centroid(self.hand_bodyparts)              # initilisation with centroid
+        self.features["centroid_direction"] = self.centroid.angle()
+        self.features["centroid_velocity"] = self.centroid.instant_velocity()
+        self.features["centroid_speed"] = self.centroid.instant_speed()
+        self.features["centroid_acc"] = self.centroid.signed_acceleration()
+        self.features["centroid_jerk"] = self.centroid.signed_jerk()
+        # self.features["centroid_velocity_peak"] = self.centroid.signed_acceleration() # TODO
+
+        # distances
+        self.features["f2_sp_distance"] = self.bodypart_distance(bp1="finger_2", bp2="soft_pad")
+        self.features["BackPad_f3_distance"] = self.bodypart_distance(bp1="Back_PAD_corner", bp2="finger_3")
+        self.features["lever_f3_dist"] = self.bodypart_distance(bp1="Lever_corner", bp2="finger_3")
+
+        # angles
+        self.features["f2_sp_angle"] = self.bodypart_angle(bp1="soft_pad", bp2="finger_2")
+        self.features["lever_angle"] = self.bodypart_angle(bp1="Lever_corner", bp2="Lever_base")
+        self.features["lever_direction"] = self.coords_set["Lever_corner"].angle()
+
+        # others
+        self.features["lever_velocity"] = self.coords_set["Lever_corner"].instant_velocity()
+        self.features["aperture_area"] = (self.bodyparts_area(["finger_3", "Phalanx_1_finger_3", "Base_finger_3", "Hand_base", "Base_finger_2", "Phalanx_1_finger_2", "finger_2"])
+                                        +
+                                        self.bodyparts_area(["soft_pad", "Hand_base", "Base_finger_2", "Phalanx_1_finger_2", "finger_2"]))
         
+        self.features["f2_extension"] = (self.bodypart_distance("Base_finger_2", "finger_2") /
+                                        (self.bodypart_distance("finger_2", "Phalanx_1_finger_2") 
+                                        + self.bodypart_distance("Base_finger_2", "Phalanx_1_finger_2") )
+                                        )
+        self.features["f3_extension"] = (self.bodypart_distance("Base_finger_3", "finger_3") /
+                                        (self.bodypart_distance("finger_3", "Phalanx_1_finger_3") 
+                                        + self.bodypart_distance("Base_finger_3", "Phalanx_1_finger_3") )
+                                        )
+
         self.features["spatial_behavior"] = self.classify_spatial_trajectory(self.centroid.coords)
 
+
+        
 
     def bodypart_angle(self, bp1: str = "soft_pad", bp2: str = "finger_3", 
                                coords_set: dict[str, Trajectory] | None = None) -> np.ndarray:
