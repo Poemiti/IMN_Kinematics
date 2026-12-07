@@ -5,10 +5,13 @@ import pandas as pd
 from pathlib import Path
 import numpy as np
 from .Outcome import Outcome
+from collections import defaultdict, deque
+from itertools import combinations
+import warnings
+from scipy.signal import savgol_filter
 from dataclasses import dataclass, field
 
 import matplotlib.pyplot as plt
-
 
 class Trajectory: 
     """Method only class to compute stuff on coordinates (pd.Dataframes) containing: x, y, t"""
@@ -22,9 +25,12 @@ class Trajectory:
 
     # ------------- plotting function ------------    
 
-    def plot_traj(self, coords: pd.DataFrame, ax: plt.axes, fig, 
-                  color: str = "k", show_time: bool= False, label: str = None) -> plt.axes: 
-        
+    def plot_traj(self, ax: plt.axes, fig, 
+                  color: str = "k", show_time: bool= False, label: str = None, 
+                  coords: pd.DataFrame = None) -> plt.axes: 
+        if coords is None:
+            coords = self.coords
+
         ax.plot(coords["x"], coords["y"], color=color)
         sc = ax.scatter(coords["x"], coords["y"], 
                         c=coords["t"] if show_time else color, 
@@ -40,7 +46,7 @@ class Trajectory:
 
     ############## Compute some metrics ###################
 
-    def crop_xy(self, coords: pd.DataFrame = None, start: float = 0, end: float = 0.4) -> pd.DataFrame :  
+    def crop_xy(self, start: float, end: float, coords: pd.DataFrame = None) -> pd.DataFrame :  
         """Crop coordinates from [start : end]"""
         if coords is None:
             coords = self.coords
@@ -230,29 +236,6 @@ class Trajectory:
         cropped_coords = self.crop_xy(coords, start, end)
 
         return self.path_length(cropped_coords) / self.duration(cropped_coords)
-
-
-    def align_coordinates(self, ref_coords: pd.DataFrame, coords=None) -> pd.DataFrame:
-        """
-        Align self.coords to a ref_coords dataframe using an affine transformation.
-        return the aligned version of self.coords
-        """
-        # TODO
-
-        from skimage.transform import estimate_transform
-        if coords is None:
-            coords = self.coords
-        
-        tform = estimate_transform('affine', coords, ref_coords)
-
-        aligned = coords.copy()
-
-        valid = aligned[['x', 'y']].notna().all(axis=1)
-        aligned.loc[valid, ['x', 'y']] = tform(aligned.loc[valid, ['x', 'y']].values)
-
-        return aligned
-
-
         
 
 
@@ -273,7 +256,6 @@ class TrajectoryDLC(Trajectory):
                 bodypart: str,
                 cm_per_pixel: float,
                 time_pad_off: float,
-                shift: tuple[float], 
                 fps: float = 125, 
                 frame_height_px: int = 512, 
                 frame_width_px: int = 512): 
@@ -282,7 +264,6 @@ class TrajectoryDLC(Trajectory):
         self.view = view
         self.bodypart = bodypart
         self.cm_per_pixel = cm_per_pixel
-        self.shift = shift
 
         # constants
         self.fps = fps
@@ -324,7 +305,7 @@ class TrajectoryDLC(Trajectory):
         """Flip pixel axes (top-left origin) to a bottom-left-origin cartesian plane
         Coordinates must be in pixels"""
         y = self.frame_height_px - y
-        if self.view != "left":   # non-left views are also mirrored horizontally
+        if "left" in self.view :   # non-left views are also mirrored horizontally
             x = self.frame_width_px - x
         return x, y
 
@@ -359,10 +340,14 @@ class TrajectoryDLC(Trajectory):
         return float(x_t.iloc[0]), float(y_t.iloc[0])
 
 
+    def _apply_shift(self, shift: tuple[float, float], coords: pd.DataFrame = None) -> pd.DataFrame: 
+        if coords is None:
+            coords = self.coords
+        coords["x"] = coords["x"] + shift[0]
+        coords["y"] = coords["y"] + shift[1]
+
+        return coords
         
-     
-     # ------------------------ preprocessing methods --------------------
-   
 
 
 @dataclass
@@ -372,6 +357,11 @@ class BodypartStatus:
     state: str
     duration_frame: int | None = None
     duration_sec: float | None = None
+    n_raw_outlier: int = None
+    n_inter_nan: int = None
+    longest_cons_outlier: int = None
+    longest_cons_nan: int = None
+
     stage_outcomes: dict = field(default_factory=lambda: {
                                 name: Outcome(stage=name, order=i)
                                 for i, name in enumerate(BodypartStatus.STAGES)})
@@ -383,9 +373,10 @@ class BodypartStatus:
         outcome.success = success
         outcome.reason = reason
 
-    def is_valid(self, upto: str = None) -> bool:
-        limit = self.stage_outcomes[upto].order if upto else float("inf")
-        return all(o.success for o in self.stage_outcomes.values() if o.order <= limit)
+    def is_valid(self) -> bool:
+        """a bodypart is valid if the last stage is successful (in this case, validation)"""
+        last_stage = BodypartStatus.STAGES[-1]
+        return self.stage_outcomes[last_stage].success
 
     def failure(self) -> Outcome | None:
         for outcome in sorted(self.stage_outcomes.values()):
@@ -401,6 +392,10 @@ class BodypartStatus:
             "state": self.state,
             "duration_frame": self.duration_frame,
             "duration_sec": self.duration_sec,
+            "n_raw_outlier": self.n_raw_outlier,
+            "n_inter_nan": self.n_inter_nan,
+            "longest_cons_outlier": self.longest_cons_outlier,
+            "longest_cons_nan": self.longest_cons_nan,
             "is_valid": self.is_valid(),
         }
 
@@ -410,6 +405,10 @@ class BodypartStatus:
                     state=data["state"],
                     duration_frame=data.get("duration_frame"),
                     duration_sec=data.get("duration_sec"),
+                    n_raw_outlier=data.get("n_raw_outlier"),
+                    n_inter_nan=data.get("n_inter_nan"),
+                    longest_cons_outlier=data.get("longest_cons_outlier"),
+                    longest_cons_nan=data.get("longest_cons_nan"),
                     stage_outcomes={k: Outcome.from_dict(v)
                                     for k, v in data.get("stage_outcomes", {}).items()},)
 
@@ -425,11 +424,12 @@ class DLCTracking:
     def __init__(self, 
                  path: Path,
                  view: str, 
-                 bodyparts: list[str], 
+                 bodyparts_to_use: list[str], 
                  cm_per_pixel: float, 
                  time_pad_off: float, 
-                 shift: tuple[float, float], 
                  status: dict[str, dict] | None = None,
+                 outcomes: dict[str, dict] | None = None,
+                 shift : tuple | None = None,
                  fps=125, frame_h=512, frame_w=512):
         
         self.file = self.file_cls(path)
@@ -437,54 +437,74 @@ class DLCTracking:
         self.path = path
         self.view = view
         self.cm_per_pixel = cm_per_pixel
-        self.shift = shift
 
         # constants
-        self.bodyparts = bodyparts
+        self.bodyparts_to_use = bodyparts_to_use
+        self.dlc_bodyparts = None
         self.fps = fps
         self.frame_height_px = frame_h
         self.frame_width_px = frame_w
 
-        if status is None: 
-            self.status = {bp: BodypartStatus(bp, state="raw") for bp in bodyparts}
-        else : 
-            self.status = {bp: BodypartStatus.from_dict(stat) for bp, stat in status.items()}
-            
+
+        self.status = status if status else None
+        
+        self.outcome = outcomes if outcomes is not None else {name: Outcome(stage=name, order=i)
+                                                              for i, name in enumerate(BodypartStatus.STAGES)}
+
         self.coords_set: dict[str, TrajectoryDLC] = None
         self.scorer: str = None
+        self.shift: tuple[float, float] = None or shift
 
     # --- I/O ---
 
-    def save_csv(self, save_as: Path):
-        data = {bp: traj.coords.set_index("t")
-                for bp, traj in self.coords_set.items()}
+    def save_csv(self, save_as: Path, coords_set=None):
+        if coords_set is None: 
+            coords_set = self.coords_set
+        if save_as is None : 
+            raise FileExistsError(f"'{save_as}' is not a correct path")
 
+        if isinstance(coords_set[self.bodyparts_to_use[0]], TrajectoryDLC): 
+            data = {bp: traj.coords.set_index("t")
+                    for bp, traj in coords_set.items()}
+        else: 
+            data = {bp: df.set_index("t")
+                    for bp, df in coords_set.items()}
+        
         df = pd.concat({self.scorer: pd.concat(data, axis=1)}, axis=1, 
                        names=["scorer", "bodyparts", "coords"])
+
         df.to_csv(save_as)
 
 
-    def load(self, only_valid=True) -> dict[str, Trajectory]:
+    def _make_coord_set(self, df, bps): 
+        return {bp: self.trajectory_cls(df[bp].reset_index(), self.view,
+                bp, self.cm_per_pixel, self.time_pad_off,
+                self.fps, self.frame_height_px, self.frame_width_px) 
+                for bp in bps}
+
+
+    def load(self, only_valid=True) -> dict[str, TrajectoryDLC]:
         df = pd.read_csv(self.path, header=[0, 1, 2], index_col=0)
         self.scorer = df.columns[0][0]
+
         df = df.droplevel(0, axis=1)
         df = df.iloc[1:].reset_index(drop=True)
         df.index = np.arange(len(df)) / self.fps
         df.index.name = "t"
+        self.dlc_bodyparts = df.columns.get_level_values(0).unique().tolist()
+        if self.status is None : 
+            self.status = {bp: BodypartStatus(bp, state="raw") for bp in self.dlc_bodyparts}
 
         if only_valid: 
-            bps = [bp for bp in self.bodyparts if self.status[bp].is_valid()]
+            bps = [bp for bp in self.bodyparts_to_use if self.status[bp].is_valid()]
             # print([f"{bp}: {stat}" for bp, stat in self.status.items()]) 
         else:
-            bps = self.bodyparts
+            bps = self.dlc_bodyparts
 
         if bps == []: 
             return None
 
-        self.coords_set = {bp: self.trajectory_cls(df[bp].reset_index(), self.view,
-                            bp, self.cm_per_pixel, self.time_pad_off,
-                            self.shift, self.fps, self.frame_height_px, self.frame_width_px) 
-                            for bp in bps}
+        self.coords_set = self._make_coord_set(df, bps)
 
         for bp, stat in self.status.items():
             if only_valid and not stat.is_valid() : 
@@ -496,297 +516,510 @@ class DLCTracking:
 
     # --- preprocess ---
 
-    def preprocess(self, thresh, gap_scale, interp_method, max_gap) -> pd.DataFrame:
-        """Open raw DLC output
-        1. detect outlier of raw trajectories
-        2. remove thus outliers
-        3. interpolated missing coordinates
-        4. detect outliers of interpolated coordinates
-        Returns a big dataframe containing 2 levels: 
-            1st level = bodypart name
-            2nd level = raw coordinates, raw outlier mask, interpolated coordinates, inter outlier mask"""
-        
-        raw = self.load(only_valid=False)
-        outlier_results = {}
-        interpolated_results = {}
-        raw_coords = {}
+    def compute_camera_shift(self, ref_coords: dict[str, tuple[float, float]]) -> tuple[float, float] : 
+        if self.coords_set is None: 
+            self.load(only_valid=False)
 
-        for bp in self.bodyparts:
+        ref_bodypart = next(iter(ref_coords))
+        source_pts = self.coords_set[ref_bodypart].coords.loc[0, ["x", "y"]]
+        dx = float(ref_coords[ref_bodypart][0] - source_pts["x"])
+        dy = float(ref_coords[ref_bodypart][1] - source_pts["y"])
 
-            traj: TrajectoryDLC = raw[bp]
-            c = traj._array_to_scaled_cartesian()
-
-            # 1. outlier removal of raw
-            outlier: pd.DataFrame = self.filter_outliers(c, thresh, gap_scale)
-            
-            # 2. outlier removal of interpolated
-            interpolated = self.interpolate_data(outlier, interp_method, max_gap)
-            interpolated_outlier = self.filter_outliers(interpolated, thresh, gap_scale)
-
-            interpolated["mask"] = interpolated_outlier["mask"]
-            interpolated["local_dists"] = interpolated_outlier["local_dists"]
-            interpolated["local_thresh"] = interpolated_outlier["local_thresh"]
-
-            raw_coords[bp] = c
-            outlier_results[bp] = outlier
-            interpolated_results[bp] = interpolated
-
-        raw_coords_df: pd.DataFrame = pd.concat(raw_coords, axis=1)    # columns: (bodypart, coords)
-        outlier_df: pd.DataFrame = pd.concat(outlier_results, axis=1)          # columns: (bodypart, coords)
-        inter_df: pd.DataFrame = pd.concat(interpolated_results, axis=1)          # columns: (bodypart, coords)
-
-        outliers_masks = {bp: data["mask"] for bp, data in outlier_results.items()}
-        crop_idx, crop_necessary = self.crop_begining_frames(outliers_masks)
-
-        if crop_necessary: 
-            raw_coords_df = raw_coords_df.iloc[crop_idx:]
-            outlier_df = outlier_df.iloc[crop_idx:]
-            inter_df = inter_df.iloc[crop_idx:]
-
-        return raw_coords_df, outlier_df, inter_df
+        self.shift = [round(dx, 2), round(dy, 2)]
+        return self.shift
 
 
+    def _rolling_median(self, v: np.ndarray, window: int | None = None) -> np.ndarray:
+        if window is None:
+            return np.nanmedian(v, axis=0)
+        mp = max(3, window // 3)
+        out = pd.DataFrame(v).rolling(window, center=True, min_periods=mp).median().to_numpy()
+        return out.reshape(v.shape)  
 
-    def crop_begining_frames(self, outliers_masks, lim=10):
-        """Return the crop index and whether cropping is necessary.
 
-        Crop from the earliest first-outlier index if it occurs within
-        the first `lim` frames for any body part.
+    def _robust_z(self, v: np.ndarray, floor: float, scale_window: int | None = None) -> np.ndarray:
+        med = self._rolling_median(v, scale_window)
+        dev = v - med
+        mad = self._rolling_median(np.abs(dev), scale_window) * 1.4826
+        return dev / np.fmax(mad, floor)     # fmax: a NaN scale falls back to the floor
+    
+    def _angle(self, u: np.ndarray, w: np.ndarray) -> np.ndarray:
+        """Unsigned angle between vectors u and w, in [0, pi]. Stable near 0 and pi."""
+        cross = u[:, 0] * w[:, 1] - u[:, 1] * w[:, 0]
+        return np.arctan2(np.abs(cross), (u * w).sum(1))
+    
+    
+    def _spike_flags(self, x, k, floor, window=None):
+        r = np.full(len(x), np.nan)
+        r[1:-1] = np.linalg.norm(x[1:-1] - 0.5 * (x[:-2] + x[2:]), axis=1)
+        med = self._rolling_median(r, window)                       # use the pd.Series version
+        mad = self._rolling_median(np.abs(r - med), window) * 1.4826
+        thr = med + k * np.fmax(mad, floor)
+        prev_r = np.r_[np.nan, r[:-1]]; next_r = np.r_[r[1:], np.nan]
+        is_peak = (r >= np.nan_to_num(prev_r, nan=-1)) & (r >= np.nan_to_num(next_r, nan=-1))
+        return (r > thr) & is_peak
+    
+    def _fill_short_gaps(self, s: pd.Series, max_gap: int, max_edge_gap: int | None = None) -> pd.Series:
+        """Linear interpolation inside, nearest valid value at the first/last frames.
+        Gaps longer than `max_gap` (`max_edge_gap` at the start/end) stay NaN."""
+        max_edge_gap = max_gap if max_edge_gap is None else max_edge_gap
+        isna = s.isna() # bool mask
+
+        if not isna.any():
+            return s
+
+        filled = s.interpolate(limit_area="inside").ffill().bfill() 
+        gap_id = (isna != isna.shift()).cumsum()
+        gap_len = isna.groupby(gap_id).transform("sum")
+        is_edge = pd.Series(False, index=s.index)
+
+        if isna.iloc[0]:
+            is_edge |= gap_id == gap_id.iloc[0]
+
+        if isna.iloc[-1]:
+            is_edge |= gap_id == gap_id.iloc[-1]
+
+        limit = np.where(is_edge, max_edge_gap, max_gap)
+        filled[isna & (gap_len > limit)] = np.nan
+        return filled
+    
+    
+    def _skeleton_order(self, skeleton, roots=None):
+        """Parent of each keypoint and a root-first order (breadth-first, no recursion).
+    
+        Without `roots`, the keypoint with most neighbours of each connected part of the
+        skeleton is the root (here: Hand_base for the hand).
         """
-        first_outlier_idxs = [
-            idx
-            for mask in outliers_masks.values()
-            if (idx := np.flatnonzero(mask)[0:1]).size > 0
-        ]
-
-        if not first_outlier_idxs:
-            return None, False
-
-        first_outlier_idxs = [idx[0] for idx in first_outlier_idxs]
-        crop_idx = min(first_outlier_idxs)
-
-        crop_necessary = crop_idx < lim
-
-        return (crop_idx if crop_necessary else None), crop_necessary
-
-    def longest_consecutive_true(self, mask):
-        mask = np.asarray(mask, dtype=bool)
-        padded = np.concatenate(([False], mask, [False]))
-        edges = np.flatnonzero(padded[1:] != padded[:-1])
-        
-        return int((edges[1::2] - edges[::2]).max(initial=0))
-
-
-
-    def outlier_euclidian_dist_anchored(self, coords: pd.DataFrame, threshold: float, gap_scale: float = 0.0):
+        adj = defaultdict(list)
+        for a, b in skeleton:
+            adj[a].append(b)
+            adj[b].append(a)
+        if roots is None:
+            roots, seen_comp = [], set()
+            for start in sorted(adj):
+                if start in seen_comp:
+                    continue
+                comp, stack = [], [start]
+                seen_comp.add(start)
+                while stack:
+                    u = stack.pop()
+                    comp.append(u)
+                    for w in adj[u]:
+                        if w not in seen_comp:
+                            seen_comp.add(w)
+                            stack.append(w)
+                roots.append(max(sorted(comp), key=lambda u: len(adj[u])))
+        parent, order, seen, queue = {}, [], set(roots), deque(roots)
+        while queue:
+            u = queue.popleft()
+            order.append(u)
+            for w in adj[u]:
+                if w not in seen:
+                    seen.add(w)
+                    parent[w] = u
+                    queue.append(w)
+        return order, parent
+    
+    
+    def _fill_skeleton(self, coords, skeleton, max_gap, max_edge_gap=None, roots=None, polar=True):
+        """Fill gaps by interpolating each keypoint *relative to its parent* in the skeleton.
+    
+        Roots are interpolated in time as usual. A child is rebuilt as
+        (already filled parent) + (interpolated child-minus-parent vector), so it keeps
+        following its parent through the gap instead of sliding along a straight line.
+        polar=True interpolates the length and direction of that vector (the bone keeps
+        a length between its two known lengths and rotates smoothly); polar=False
+        interpolates its x and y. Valid points are never modified.
         """
-        Sequential outlier detection anchored on the last CONFIRMED-good point.
-        Correctly catches 'stuck cluster' outliers (consecutive bad points that
-        are close to each other but far from the real trajectory), which a
-        naive previous-point diff cannot see.
+        order, parent_dict = self._skeleton_order(skeleton, roots)  
+        # order: list of bodypart, start with the roots then follow the tree, level by level
+        # parent: dict(child: parent)
 
-        :param threshold: max plausible distance for a single-frame step
-        :param gap_scale: extra allowed distance per frame since last good point,
-                        to avoid falsely flagging legitimate fast movement
-                        after a gap (e.g. during peak reach velocity)
-        """
-        xy = coords[["x", "y"]].to_numpy()
-        n = len(xy)
-        is_outlier = np.zeros(n, dtype=bool)
-        local_thresholds = np.zeros(n, dtype=float)
-        local_thresholds[0] = threshold
-        local_dists = np.zeros(n, dtype=float)
-        local_dists[0] = 0
-
-        last_good_idx = 0
-        for i in range(1, n):
-            if np.isnan(xy[i]).any():
-                continue
-            gap = i - last_good_idx
-            local_threshold = threshold + gap_scale * (gap-1)
-            local_thresholds[i] = local_threshold
-            dist = np.linalg.norm(xy[i] - xy[last_good_idx])
-            local_dists[i] = dist
-
-            if dist < local_threshold:
-                last_good_idx = i      # accept -> becomes new anchor
+        out = {}
+        for bp in order:
+            df = coords[bp]
+            res = df.copy()
+            if bp not in parent_dict:    # if bp is a root (Hand_base, Lever_base)
+                for col in ("x", "y"):
+                    res[col] = self._fill_short_gaps(df[col], max_gap, max_edge_gap)
             else:
-                is_outlier[i] = True   # stays flagged; anchor NOT updated
-        return is_outlier, local_thresholds, local_dists
+                parent = parent_dict[bp]
+                diff = df[["x", "y"]] - out[parent][["x", "y"]]
+                dx, dy = diff["x"], diff["y"]
 
+                if polar:
+                    length, angle = np.hypot(dx, dy), np.arctan2(dy, dx)
+                    valid_angle = angle.notna()
 
-    def filter_outliers(self, coords: pd.DataFrame, thresh: float=0.6, gap_scale: float= 0.0) -> pd.DataFrame : 
+                    unwrapped_angle = angle.copy() # 
+                    unwrapped_angle[valid_angle] = np.unwrap(angle[valid_angle].to_numpy())
+
+                    filled_lenght = self._fill_short_gaps(length, max_gap, max_edge_gap)
+                    filled_angle = self._fill_short_gaps(unwrapped_angle, max_gap, max_edge_gap)
+
+                    # back to cartesian coordinates
+                    fx = filled_lenght * np.cos(filled_angle)
+                    fy = filled_lenght * np.sin(filled_angle)
+                else:
+                    fx = self._fill_short_gaps(dx, max_gap, max_edge_gap)
+                    fy = self._fill_short_gaps(dy, max_gap, max_edge_gap)
+
+                res["x"] = df["x"].where(df["x"].notna(), out[parent_dict[bp]]["x"] + fx)
+                res["y"] = df["y"].where(df["y"].notna(), out[parent_dict[bp]]["y"] + fy)
+
+            out[bp] = res
+
+        for bp, df in coords.items():
+            out.setdefault(bp, df.copy())
+        return out
+
+    
+    def remove_outlier(self, 
+            coords_dict: dict[str, pd.DataFrame],
+            skeleton: list[list[str]] | None = None,
+            *,
+            z_thresh: float = 3.0,
+            likelihood_thresh: float = 0.6,
+            spike_k: float = 5.0,
+            length_floor: float = 1,
+            angle_floor_deg: float = 5.0,
+            score_min: float = 1.2,
+            interpolate: bool = True,
+            use_angle: bool = False,
+            max_gap: int = 10,
+            root_bodyparts: tuple[str] = ("Hand_base", "Lever_base",), 
+            scale_window: int | None = None,
+            return_scores: bool = False,
+            return_measures: bool = False,
+        ):
+        """Detect misplaced keypoints using the skeleton and set them to NaN.
+    
+        Parameters
+        ----------
+        coords_dict : {bodypart: DataFrame with columns "x", "y", "likelihood"}
+            All DataFrames must share the same length / index.
+        skeleton : list of [bodypart_a, bodypart_b] edges (defaults to SKELETON).
+        z_thresh : robust z-score above which a bone length or joint angle is abnormal.
+        likelihood_thresh : likelihood below this adds a small (0.5) suspicion to a keypoint.
+        spike_k : how many MADs above the median frame-to-frame step counts as a jump.
+        length_floor : minimum scale (pixels) for bone-length deviations.
+        angle_floor_deg : minimum scale (degrees) for angle deviations.
+        score_min : evidence a keypoint needs to be removed. 1.5 = more than one kind of
+            evidence; lower it (e.g. 1.0) to be more aggressive.
+        interpolate : linearly fill removed points (and any existing NaNs) in short gaps.
+        use_angle : bool to use angle difference for interpolation (defautl set to False)
+        max_gap : longest gap (in frames) that gets interpolated.
+        scale_window : frames, or None. If set, the MAD used to scale bone-length and angle
+            deviations is a rolling MAD over this window instead of one value per clip, so
+            noisier phases (e.g. motion blur during a reach) tolerate larger deviations.
+            Use a long window (e.g. 31-61) so that a glitch cannot inflate its own scale.
+    
+        Returns
+        -------
+        clean : dict of DataFrames (copies) with outliers set to NaN (then interpolated).
+        outliers : boolean DataFrame (frames x bodyparts_to_use), True where a point was removed.
+        scores : only if return_scores=True. One row per (frame, bodypart) that had any
+            evidence, with the contribution of each signal (edge, angle, spike, low_lik),
+            their sum (score), whether it was removed, the removal order within the frame
+            (step) and a readable `reason` such as "edge+angle".
+        measures : only if return_measures=True (last item returned). Dict of frame-indexed
+            DataFrames for every frame, outliers or not:
+            "length"   : bone lengths in pixels, columns "A-B" (one per skeleton edge)
+            "length_z" : their robust z-scores (what is compared with z_thresh)
+            "angle"    : joint angles in degrees, columns "A-V-C" (V is the vertex)
+            "angle_z"  : their robust z-scores
         """
-        Detect outliers in coordinates and put them to NaN
-
-        :param coords: coordinates (must contain x, y columns)
-        :param stat_method:
-        - 'regression': dists distance to computed polynomial regression < threshold
-        - 'eucli': euclidian distance between 2 consecutive points > threshold
-        """
-        if coords is None:
-            coords = self.coords
+        parts = self.bodyparts_to_use
+    
+        # missing = [p for p in parts if p not in skeleton]
+        # if missing:
+        #     raise KeyError(f"Bodyparts in coords_dict but not in skeleton: {missing}")
         
-        filtered_coords: pd.DataFrame = coords.copy()
+        index = coords_dict[parts[0]].index
+        n = len(index)
+        if any(len(coords_dict[p]) != n for p in parts):
+            raise ValueError("All DataFrames must have the same number of frames.")
+    
+        xy = {p: coords_dict[p][["x", "y"]].to_numpy(float) for p in parts}
+        low = {p: coords_dict[p]["likelihood"].to_numpy(float) < likelihood_thresh for p in parts}
+    
+        # ---- evidence 1: bone lengths --------------------------------------------------
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN columns
+    
+            L = np.stack([np.linalg.norm(xy[a] - xy[b], axis=1) for a, b in skeleton], axis=1)
+            z_edge = np.abs(self._robust_z(L, length_floor, scale_window))
+            bad_edge = z_edge > z_thresh
+    
+            # ---- evidence 2: joint angles (every pair of neighbours around a node) ----
+            adj = defaultdict(list)
+            for a, b in skeleton:
+                adj[a].append(b)
+                adj[b].append(a)
+            triplets = [(a, v, c) for v, nb in adj.items() for a, c in combinations(nb, 2)]
 
-        outlier_mask, local_thresholds, local_dists = self.outlier_euclidian_dist_anchored(coords, threshold=thresh, gap_scale=gap_scale)
+            if triplets:
+                A = np.stack([self._angle(xy[a] - xy[v], xy[c] - xy[v]) for a, v, c in triplets], axis=1)
+                z_angle = np.abs(self._robust_z(A, np.deg2rad(angle_floor_deg), scale_window)) 
+                bad_angle = z_angle > z_thresh
+            else:
+                A = z_angle = np.zeros((n, 0))
+                bad_angle = np.zeros((n, 0), dtype=bool)
+    
+            # ---- evidence 3: temporal spikes ------------------------------------------
+            spike = {p: self._spike_flags(xy[p], spike_k, length_floor, scale_window) for p in parts}
+    
+        # ---- blame the right keypoint, frame by frame ----------------------------------
+        node_edges = {p: [i for i, e in enumerate(skeleton) if p in e] for p in parts}
+        node_trip = {p: [i for i, t in enumerate(triplets) if p in t] for p in parts}
+    
+        rows: list[dict] = []  # one row per (frame, bodypart) with any evidence
+    
+        def blame(t: int) -> set[str]:
+            be = set(np.flatnonzero(bad_edge[t]))
+            ba = set(np.flatnonzero(bad_angle[t]))
+            removed: set[str] = set()
+            step = 0
+            while True:
+                comps = {}
+                for p in parts:
+                    if p in removed:
+                        continue
 
-        filtered_coords.loc[outlier_mask, ["x", "y"]] = np.nan
-        filtered_coords["mask"] = outlier_mask
-        filtered_coords["local_thresh"] = local_thresholds
-        filtered_coords["local_dists"] = local_dists
+                    ie, ia = node_edges[p], node_trip[p]
+                    c = {
+                        "edge": sum(i in be for i in ie) / len(ie),
+                        "angle": sum(i in ba for i in ia) / len(ia) if ia else 0.0,
+                        "spike": float(spike[p][t]),
+                        "low_lik": 0.5 * float(low[p][t]),
+                    }
+                    c["score"] = sum(c.values())
+                    comps[p] = c
 
-        return filtered_coords
+                worst = max(comps, key=lambda p: comps[p]["score"]) if comps else None
+                if worst is None or comps[worst]["score"] <= score_min:
+                    # keep the near-misses: useful to tune score_min
+                    for p, c in comps.items():
+                        if c["score"] > 0:
+                            rows.append({"frame": t, "bodypart": p, **c,
+                                        "removed": False, "step": np.nan})
+                    break
+                rows.append({"frame": t, "bodypart": worst, **comps[worst],
+                            "removed": True, "step": step})
+                step += 1
+                removed.add(worst)
+                be -= set(node_edges[worst])  # evidence now explained by `worst`
+                ba -= set(node_trip[worst])
+                
+            return removed
+    
+        suspect = bad_edge.any(1) | bad_angle.any(1) | np.any([spike[p] for p in parts], axis=0)
+        mask = {p: np.zeros(n, dtype=bool) for p in parts}
+        for t in np.flatnonzero(suspect):
+            for p in blame(t):
+                mask[p][t] = True
+    
+        cols = ["frame", "bodypart", "edge", "angle", "spike", "low_lik", "score", "removed", "step"]
+        scores = pd.DataFrame(rows, columns=cols)
+        if len(scores):
+            scores.insert(1, "index", index[scores["frame"].to_numpy()])
+            scores["reason"] = scores[["edge", "angle", "spike", "low_lik"]].apply(
+                lambda r: "+".join(k for k, v in r.items() if v > 0), axis=1)
+            scores = scores.set_index(["frame", "bodypart"])
+        else:
+            scores["index"] = []
+            scores["reason"] = []
+    
+        # ---- clean ----------------------------------------------------------------------
+        clean = {p: df.copy() for p, df in coords_dict.items()}
+        for p in parts:
+            clean[p].loc[mask[p], ["x", "y"]] = np.nan
+        if interpolate: 
+            clean = self._fill_skeleton(clean, skeleton, max_gap, roots=root_bodyparts, polar=use_angle)
+    #         for col in ("x", "y"):
+    #             clean[p][col] = _fill_short_gaps(clean[p][col], max_gap)
+    
+        outliers = pd.DataFrame(mask, index=index)
+        result = [clean, outliers]
+        if return_scores:
+            result.append(scores)
+        if return_measures:
+            len_cols = [f"{a}-{b}" for a, b in skeleton]
+            ang_cols = [f"{a}-{v}-{c}" for a, v, c in triplets]  # vertex in the middle
+            result.append({
+                "length": pd.DataFrame(L, index=index, columns=len_cols),
+                "length_z": pd.DataFrame(z_edge, index=index, columns=len_cols),
+                "angle": pd.DataFrame(np.rad2deg(A), index=index, columns=ang_cols),
+                "angle_z": pd.DataFrame(z_angle, index=index, columns=ang_cols),
+            })
+        return tuple(result)
 
 
 
-    def interpolate_data(self, coords: pd.DataFrame, method: str, max_gap: int) -> pd.DataFrame:
-        """
-        Interpolates missing values (NaN) in coordinates dataframe.
-        Only for a number of consecutive missing values under max_gap
+    def interpolate(self, coords_dict: dict[str, pd.DataFrame], mask: dict[str, np.ndarray], 
+                    skeleton, 
+                    max_gap, 
+                    max_edge_gap: int = 5, 
+                    roots: list = ("Hand_base", "Lever_base",), 
+                    use_angle: bool = False): 
+        
+        clean = {p: df.copy() for p, df in coords_dict.items()}
+        for p in self.bodyparts_to_use:
+            clean[p].loc[mask[p], ["x", "y"]] = np.nan
+            clean = self._fill_skeleton(clean, skeleton, max_gap, max_edge_gap, roots, use_angle)
+        return clean
 
-        :param method: 
-            - 'zero'
-            - 'linear'
-            - 'splinear'
-            - 'cubic'
-            - 'spline'
-        """
-        if coords is None:
-            coords = self.coords
 
-        coords_interpolated = coords.copy() 
+    def savgol_smoothing(self, coords_dict, wind_len=13, poly=3):
+        smoothed_trajs = {}
 
-        # Minimum valid points required per method
-        min_points = {
-            'zero': 2,
-            'linear': 2,
-            'slinear': 2,
-            'cubic': 4,
-            'spline': 4
+        for bp, coords in coords_dict.items():
+            coords = coords.copy()
+
+            for col in ["x", "y"]:
+                values = coords[col].to_numpy(dtype=float)
+                smoothed = values.copy()
+
+                # Identify contiguous valid segments
+                valid = np.isfinite(values)
+                segments = np.split(
+                    np.where(valid)[0],
+                    np.where(np.diff(np.where(valid)[0]) > 1)[0] + 1
+                )
+
+                for segment in segments:
+                    n = len(segment)
+
+                    if n >= wind_len:
+                        smoothed[segment] = savgol_filter(
+                            values[segment],
+                            window_length=wind_len,
+                            polyorder=poly
+                        )
+
+                coords[col] = smoothed
+
+            smoothed_trajs[bp] = coords
+
+        return smoothed_trajs
+
+    def longest_run(self, isna: np.ndarray) -> int:
+        """Length of the longest run of consecutive True values."""
+        if not isna.any():
+            return 0
+        edges = np.diff(np.r_[0, isna.astype(int), 0])
+        return int((np.flatnonzero(edges == -1) - np.flatnonzero(edges == 1)).max())
+    
+
+    def assess_trajectory(self, bp, outlier_mask, interpol: pd.DataFrame) -> dict:
+        n_nan = interpol["x"].isna().sum()
+        n_out = np.asarray(outlier_mask).sum()
+        duration = len(interpol)
+
+        if duration == 0:
+            return dict(
+                bp=bp,
+                success=False,
+                state="rejected",
+                reason="empty trajectory"
+            )
+
+        nan_mask = interpol["x"].isna().to_numpy()
+        outlier_mask = np.asarray(outlier_mask, dtype=bool)
+
+        percent_nan = n_nan / duration * 100
+        longest_nan = self.longest_run(nan_mask)
+
+        percent_out = n_out / duration * 100
+        longest_out = self.longest_run(outlier_mask)
+
+        # update bodypart status
+        self.status[bp].n_raw_outlier = n_out
+        self.status[bp].n_inter_nan = n_nan
+        self.status[bp].longest_cons_outlier = longest_out
+        self.status[bp].longest_cons_nan = longest_nan
+
+        result = dict(bp=bp, success=True, state=None, reason=None)
+
+        assess_rejected = {
+            "n_nans >= 10%": percent_nan >= 10,
+            "n_out >= 20%": percent_out >= 20,
+            "consecutive nan >= 8": longest_nan >= 8,
+            "consecutive out >= 16": longest_out >= 16,
         }
 
-        for col in ["x", "y"]:
-            series = coords[col]
-            before_nans = series.isna().sum()
-            valid = series.dropna()
-
-            # Determine if fallback to linear is needed
-            use_method = method
-            if len(valid) < min_points.get(method, 2):
-                print(f"Column {col} has only {len(valid)} valid points; falling back to linear interpolation.")
-                use_method = 'linear'
-
-            # Perform interpolation for interior gaps
-            if use_method == 'spline':
-                # Use a cubic spline of order 3
-                interp_series = series.interpolate(
-                    method='spline',
-                    order=3,
-                    s=0,
-                    limit=max_gap,
-                    limit_direction='both'
-                )
-            else:
-                interp_series = series.interpolate(
-                    method=use_method,
-                    limit=max_gap,
-                    limit_direction='both'
-                )
-            # Fill leading/trailing small gaps via backward/forward fill
-            interp_series = interp_series.bfill(limit=max_gap)
-            interp_series = interp_series.ffill(limit=max_gap)
-
-            after_nans = interp_series.isna().sum()
-            # print(f"Number of NaNs before interpolation : {before_nans}, after : {after_nans}")
-
-            coords_interpolated[col] = interp_series
-
-        return coords_interpolated
-
-
-
-    def _get_affine_transform(self, src, dst):
-        """
-        Calculate affine transformation from src to dst.
-        src and dst: arrays of shape (4, 2)
-        """
-
-        A = np.column_stack([
-            src[:, 0],
-            src[:, 1],
-            np.ones(len(src))
-        ])
-
-        # Solve for x and y transformations
-        params, _, _, _ = np.linalg.lstsq(A, dst, rcond=None)
-
-        return params
-
-
-    def _apply_transform(self, points, params):
-        """
-        Apply affine transformation to coordinates.
-        """
-
-        A = np.column_stack([
-            points[:, 0],
-            points[:, 1],
-            np.ones(len(points))
-        ])
-
-        return A @ params
-            
-
-    def align_to_ref(self, ref_coords: dict[str, Trajectory]) -> dict[str, TrajectoryDLC]:
-        """Align coords_set to a set of ref_coords
-        Ref coords must contain bodyparts present in the TrajectoryDLC set"""
-
-        aligned = {
-            bp: df.copy()
-            for bp, df in self.coords_set.items()
-            if bp not in ref_coords
+        assess_suspicious = {
+            "nans present": n_nan > 0,
+            "n_out >= 3%": percent_out >= 3,
         }
 
-        ref_names = list(ref_coords.keys())
+        rejected_reasons = [reason for reason, condition in assess_rejected.items() if condition]
+        suspicious_reasons = [reason for reason, condition in assess_suspicious.items() if condition]
 
-        # Use the same reference coordinate system at every frame
-        for t in ref_coords[ref_names[0]].coords['t']:
+        if rejected_reasons:
+            result["state"] = "rejected"
+            result["success"] = False
+            result["reason"] = "+".join(rejected_reasons)
 
-            # Source reference coordinates at time t
-            src = np.array([self.coords_set[ref].coords.loc[
-                    self.coords_set[ref].coords['t'] == t, ['x', 'y']].values[0]
-                    for ref in ref_names
-            ])
+        elif suspicious_reasons:
+            result["state"] = "suspicious"
+            result["success"] = False
+            result["reason"] = "+".join(suspicious_reasons)
 
-            # Target reference coordinates
-            dst = np.array([ref_coords.coords[ref].loc[
-                    ref_coords[ref].coords['t'] == t, ['x', 'y']].values[0]
-                    for ref in ref_names
-            ])
+        else:
+            result["state"] = "valid"
+            result["reason"] = "no nan + n_out <= 3%"
 
-            # Calculate transformation
-            params = self._get_affine_transform(src, dst)
+        return result
 
-            # Transform every bodypart
-            for bp in aligned:
 
-                mask = aligned[bp]['t'] == t
 
-                points = aligned[bp].loc[mask, ['x', 'y']].values
+    def assess_tracking(self, traj_assess: dict) -> dict:
 
-                if len(points) > 0 and np.isfinite(points).all():
-                    transformed = self._apply_transform(points, params)
+        n_bodypart = len(traj_assess)
+        n_rejected = sum(stat["state"] == "rejected"for stat in traj_assess.values())
+        n_suspicious = sum(stat["state"] == "suspicious"for stat in traj_assess.values())
+        n_nan_present = sum("nans present" in stat["reason"] for stat in traj_assess.values())
 
-                    aligned[bp].loc[mask, ['x', 'y']] = transformed
+        result = dict(
+            success=True,
+            state="valid",
+            reason="valid"
+        )
 
-        return aligned
+        rejected_nan_bps = [bp for bp, stat in traj_assess.items()
+                            if "n_nans >= 10%" in (stat["reason"] or "")]
+
+        if n_bodypart > 0 and n_rejected >= n_bodypart / 2:
+            result["success"] = False
+            result["state"] = "rejected"
+            result["reason"] = "half bodypart rejected"
+
+        elif rejected_nan_bps:
+            result["success"] = False
+            result["state"] = "rejected"
+            result["reason"] = f"{', '.join(rejected_nan_bps)} has over 10% nans"
+
+        elif n_rejected > 0 or n_suspicious > 1 or n_nan_present > 0:
+            result["success"] = False
+            result["state"] = "suspicious"
+            result["reason"] = f"{n_suspicious} suspicious | {n_rejected} rejected | {n_nan_present} with nans"
+
+        return result
+
 
 
     # --- validation ---
 
-    def update_status(self, bp, new_coords: pd.DataFrame = None, state=None,
-                    success=None, stage=None, reason=None):
+    def update_tracking_outcome(self, stage, tracking_assessment: dict): 
+        self.outcome[stage].success = tracking_assessment["success"]
+        self.outcome[stage].reason = tracking_assessment["reason"]
+
+        return self.outcome
+
+
+    def update_status(self, bp,  stage=None, new_coords: pd.DataFrame = None,
+                    success=None, state=None, reason=None):
         if state:
             self.status[bp].state = state
 
@@ -800,3 +1033,12 @@ class DLCTracking:
 
     def status_to_dict(self): 
         return {bp: stat.to_dict() for bp, stat in self.status.items()}
+
+    def oucome_to_dict(self): 
+        return {stage: out.to_dict() for stage, out in self.outcome.items()}
+
+
+    def is_valid(self) -> bool:
+        """a tracking is valid if the last stage is successful (in this case, validation)"""
+        last_stage = BodypartStatus.STAGES[-1]
+        return self.outcome[last_stage].success
