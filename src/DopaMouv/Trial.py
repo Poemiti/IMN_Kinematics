@@ -139,9 +139,12 @@ class Trial(BaseTrial):
             self.set_success(stage="task", success=True, reason = "Successful, paw lifted")
 
 
-    def is_valid(self): 
+    def is_valid(self, use_pad_off: bool=True): 
         """A valid trial must pass those criteria:  
         - trial_outcome must all be valid (super.is_valid)
         - a pad off must have been measured"""
 
-        return super().is_valid(None) and self.time_pad_off is not None
+        if use_pad_off: 
+            return super().is_valid(None) and self.time_pad_off is not None
+        else : 
+            return super().is_valid(None) 

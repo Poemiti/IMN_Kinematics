@@ -2,7 +2,7 @@
 
 
 from src.Base.TrialGroup import TrialGroup as BaseTrialGroup
-from src.BetaMouv.Statistics import Statistics
+from src.Base.Statistics import Statistics
 
 from .Trial import Trial
 from .Trajectory import TrajectoryDLC, DLCTracking
@@ -479,7 +479,7 @@ class TrialGroup(BaseTrialGroup):
         if show_beha: 
             self.draw_behavior_proportion(data, x, g, show_beha)
 
-        self.add_trial_count_to_facet(data, g, hue_colors=LASER_STATE_PALETTE)
+        self._add_trial_count_to_facet(data, g, hue_colors=LASER_STATE_PALETTE)
 
         g.add_legend()
         g.set_titles(col_template="{col_name}", row_template="{row_name}")
@@ -545,30 +545,6 @@ class TrialGroup(BaseTrialGroup):
                     hatch=LASER_STATE_HATCH.get(row.state, ""),
                     alpha=0.15, zorder=0, lw=0)
 
-
-
-    def add_trial_count_to_facet(self, data, g, hue="laser_state", hue_colors=None,
-                            row_col="laser_intensity", col_col="laser_type", loc=(0.90, 0.81), fontsize=12):
-        """Write 'n = X' on each facet, one line per hue level."""
-        
-        counts = (data.groupby([row_col, col_col, hue])["name"]
-                    .nunique().rename("n").reset_index())
-
-        hue_levels = sorted(data[hue].unique())
-        hue_colors = hue_colors or {}
-
-        for (row_name, col_name), ax in g.axes_dict.items():   # keys are (row, col)
-            sub = counts[(counts[row_col] == row_name) & (counts[col_col] == col_name)]
-            
-            for i, level in enumerate(hue_levels):
-
-                n = int(sub.loc[sub[hue] == level, "n"].sum())
-                ax.text(loc[0], loc[1] - i * 0.08,
-                        f"n = {n}",
-                        transform=ax.transAxes, ha="left", va="top",
-                        fontsize=fontsize, color=hue_colors.get(level, "black"),
-                        bbox=dict(facecolor="white", edgecolor="none", alpha=0.6, pad=1.5),
-                        zorder=5)
 
 
     def distri_feat_per_behavior(self, save_as, data = None, behavior_varname = "spatial_behavior",

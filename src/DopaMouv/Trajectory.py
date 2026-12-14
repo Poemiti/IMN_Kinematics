@@ -22,7 +22,7 @@ sns.set_theme("talk", style="ticks", rc=custom_params, palette="pastel")
 
 
 # load project_info.yaml to get constant related to the protocole
-cfg = u.load_config("./config/BetaMouv/project_info.yaml")
+cfg = u.load_config("./config/DopaMouv/project_info.yaml")
 
 
 hand_parts = {
@@ -101,7 +101,7 @@ class TrajectoryDLC(BaseTrajectory):
     def compute_scalar_metrics(self, coords: pd.DataFrame | None = None) -> dict: 
         if coords is None:
             coords = self.coords
-        
+
         scalar_metrics = {}
         scalar_metrics["avg_velocity_laser_period"] = self.avg_velocity(coords, start=self.time_pad_off, end=self.time_pad_off + 0.325)
         scalar_metrics["tortuosity_laser_period"] = self.tortuosity_fixed_period(coords, start=self.time_pad_off, end=self.time_pad_off + 0.325)

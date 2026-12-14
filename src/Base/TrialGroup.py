@@ -1,15 +1,16 @@
 # src/Base/TrialGroup.py
 
 from .Trial import Trial as BaseTrial
+from .Statistics import Statistics as BaseStatistics
 from .Trajectory import DLCTracking
+
 import joblib, os, shutil
 from pathlib import Path
-import pandas as pd
+import pandas as pd, numpy as np
 from datetime import datetime
 from tqdm import tqdm
 import seaborn as sns
 import matplotlib.pyplot as plt
-
 
 
 custom_params = {"axes.spines.right": False, "axes.spines.top": False}
@@ -18,11 +19,39 @@ sns.set_theme("talk", style="ticks", rc=custom_params, palette="pastel")
 BOOL_PALETTE = {True: "yellowgreen", False: "tomato"}
 
 
+def darken_palette(palette: dict, factor: float = 0.5) -> dict:
+    from PIL import ImageColor
+
+    """
+    Darken a palette containing named colors or HEX values.
+
+    Args:
+        palette: Dictionary of color names or HEX values.
+        factor: 0.0 = black, 1.0 = unchanged.
+
+    Returns:
+        Dictionary containing darker HEX colors.
+    """
+    dark_palette = {}
+
+    for key, color in palette.items():
+        r, g, b = ImageColor.getrgb(color)
+
+        r = int(r * factor)
+        g = int(g * factor)
+        b = int(b * factor)
+
+        dark_palette[key] = f"#{r:02X}{g:02X}{b:02X}"
+
+    return dark_palette
+
+
 
 class TrialGroup:
     """Manager to filter trials to use by their group name"""
 
     trial_cls = BaseTrial  
+    stat_cls = BaseStatistics
 
     def __init__(self, filenames: list[Path], condition: dict):
         self.filenames = filenames
@@ -237,19 +266,19 @@ class TrialGroup:
         for trial in self.trials:
 
             for bodypart, stat in trial.trajs_success.items():
-                    for stage, outcome in stat["stage_outcomes"].items():
+                    for stage, outcome in stat.stage_outcomes.items():
 
                         records.append(trial.identity() | {
                             "bodypart": bodypart,
                             "stage": stage,
-                            "success": outcome["success"],
-                            "reason": outcome["reason"],
-                            "state": stat["state"],
-                            "n_raw_outlier": stat["n_raw_outlier"],
-                            "n_inter_nan": stat["n_inter_nan"],
-                            "longest_cons_outlier": stat["longest_cons_outlier"], 
-                            "longest_cons_nan": stat["longest_cons_nan"],
-                            "is_valid": stat["is_valid"], 
+                            "success": outcome.success,
+                            "reason": outcome.reason,
+                            "state": stat.state,
+                            "n_raw_outlier": stat.n_raw_outlier,
+                            "n_inter_nan": stat.n_inter_nan,
+                            "longest_cons_outlier": stat.longest_cons_outlier, 
+                            "longest_cons_nan": stat.longest_cons_nan,
+                            "is_valid": stat.is_valid(), 
                         })
 
         res = pd.DataFrame(records)
@@ -272,8 +301,8 @@ class TrialGroup:
             for stage, outcome in trial.tracking_success.items():
                         records.append(trial.identity() | {
                             "stage": stage,
-                            "success": outcome["success"],
-                            "reason": outcome["reason"],
+                            "success": outcome.success,
+                            "reason": outcome.reason,
                         })
 
         res = pd.DataFrame(records)
@@ -291,11 +320,14 @@ class TrialGroup:
     def load_valid_tracking(self, trial, bodyparts, only_valid=True): 
         tracking = DLCTracking(path=trial.clean_pred_path,
                                 view=trial.camera_view, 
-                                bodyparts=bodyparts,
+                                bodyparts_to_use=bodyparts,
                                 time_pad_off=trial.time_pad_off,
                                 cm_per_pixel=trial.cm_per_pixel,
                                 status=trial.trajs_success, 
                                 outcomes=trial.tracking_success)
+
+        if not tracking.is_valid(): 
+            return None
         return tracking.load(only_valid=only_valid)
 
     ####################### plotting ###################################################
@@ -400,6 +432,8 @@ class TrialGroup:
         import plotly.express as px
         from plotly.subplots import make_subplots
 
+        if rm_duplicate :
+            data = data.drop_duplicates(subset="name", keep="first")
 
         filename = "_".join(groups)
         if subfig_group: 
@@ -493,8 +527,242 @@ class TrialGroup:
         The outpath will follow the groups order."""
 
         data = self.trial_success_df()
-        if rm_duplicate :
-            data = data.drop_duplicates(subset="name", keep="first")
 
         return self.sunburst(data, output_dir, title, subfig_group, groups, rm_duplicate, show_total)
 
+
+
+    def _add_trial_count_to_facet(self, data, g, hue="laser_state", hue_colors=None,
+                            row_col="laser_intensity", col_col="laser_type", loc=(0.90, 0.81), fontsize=12):
+        """Write 'n = X' on each facet, one line per hue level."""
+        
+        counts = (data.groupby([row_col, col_col, hue])["name"]
+                    .nunique().rename("n").reset_index())
+
+        hue_levels = sorted(data[hue].unique())
+        hue_colors = hue_colors or {}
+
+        for (row_name, col_name), ax in g.axes_dict.items():   # keys are (row, col)
+            sub = counts[(counts[row_col] == row_name) & (counts[col_col] == col_name)]
+            
+            for i, level in enumerate(hue_levels):
+
+                n = int(sub.loc[sub[hue] == level, "n"].sum())
+                ax.text(loc[0], loc[1] - i * 0.08,
+                        f"n = {n}",
+                        transform=ax.transAxes, ha="left", va="top",
+                        fontsize=fontsize, color=hue_colors.get(level, "black"),
+                        bbox=dict(facecolor="white", edgecolor="none", alpha=0.6, pad=1.5),
+                        zorder=5)
+
+
+    def _lineplot_tendency(self, data, title, save_as, 
+                           col, row,
+                           x, y, hue=None,
+                           show_units: bool = False, 
+                           hue_palette = None, hue_dashes= None):
+
+
+        g = sns.FacetGrid(
+            data=data,
+            margin_titles=True,
+            col=col, 
+            row=row, 
+            height=6
+            )
+
+        g.map_dataframe(
+            sns.lineplot,
+            x=x, y=y, 
+            hue=hue, style=hue,
+            palette=hue_palette, dashes=hue_dashes,
+            estimator="mean",
+            errorbar = "se",  # SEM
+        )
+
+        if show_units:
+            g.map_dataframe(
+                sns.lineplot,
+                x=x, y=y, 
+                units="name",
+                hue=hue, style=hue, linewidth=0.5,
+                palette=hue_palette, 
+                alpha=0.3, estimator=None, sort=None,
+            )
+
+        self._add_trial_count_to_facet(data, g, hue_colors=hue_palette, row_col=row, col_col=col)
+
+        g.add_legend()
+        g.set_titles(col_template="{col_name}", row_template="{row_name}")
+        g.set_axis_labels(x, y)
+        g.figure.suptitle(title,  ha='center')
+        g.figure.subplots_adjust(top=0.9)
+
+        if save_as is not None:
+            g.savefig(save_as)
+        else : 
+            plt.show()
+        plt.close()
+
+
+
+
+    def _trim_extremes_iqr(self, df, value_col="value", group_cols=("laser_cond", "laser_intensity"), k=1.5):
+        """For distribution plot : remove extreme values with the interquarile range method (IQR)"""
+        def _trim(group):
+            q1 = group[value_col].quantile(0.25)
+            q3 = group[value_col].quantile(0.75)
+            iqr = q3 - q1
+            low = q1 - k * iqr
+            high = q3 + k * iqr
+            return group[(group[value_col] >= low) & (group[value_col] <= high)]
+
+        return (df.groupby(list(group_cols), group_keys=False)
+            .apply(_trim, include_groups=True)
+            .reset_index(drop=True)
+        )
+
+
+    def _add_stat_annotations(self, ax, data, metric, statistics, order, hue, hue_order):
+        from statannotations.Annotator import Annotator
+
+        def parse_group(g):
+            cond, intensity = g.split(".")
+            return (cond, intensity)
+        
+        # Build pairs list
+        pairs = [
+            (parse_group(row["group1"]),
+            parse_group(row["group2"]))
+            for _, row in statistics.iterrows()
+        ]
+        print(pairs)
+
+        if len(pairs) == 0:
+            return
+
+        annotator = Annotator(
+                ax,
+                pairs,
+                data=data,
+                x="laser_cond",
+                y=metric,
+                hue=hue,
+                order=order,
+                hue_order=hue_order
+            )
+
+        # We already computed p-values = no test
+        annotator.configure(test=None, text_format="star",   # or "simple"
+                            loc="inside", verbose=0)
+
+        # Use adjusted p-values
+        # pvalues = statistics["p_adj"].values
+        pvalues = statistics["p_value"].values
+
+        annotator.set_pvalues(pvalues)
+        annotator.annotate()
+
+
+
+
+    def violin_statistic(self, comparisons, metric: str, 
+                        save_as: Path, bodypart: str = "finger_3", 
+                        strip: bool = True,
+                        condition_name: str = "laser_type", 
+                        order: list[str] = ["Conti_LaserOff", "Beta_LaserOff", "Conti_LaserOn", "Beta_LaserOn"], 
+                        merge_Off: bool = False , 
+                        hue="laser_intensity", hue_palette: dict=None,  ): 
+
+        data = self.scalar_df()
+        data = self.extract_bodypart_data(data, bodypart)
+
+        if merge_Off: 
+            data["laser_cond"] = np.where(data["laser_state"] == "LaserOff", data["laser_state"], data[condition_name])        
+        else : 
+            data["laser_cond"] = data[condition_name] + "_" + data["laser_state"]
+
+
+        # compute statistics
+        Stat = self.stat_cls(data=data, metric=metric)
+        stat_res = Stat.compute_statistics(comparisons)
+
+        kruskal_significant = "mann_whitney" in stat_res.keys()
+
+        if kruskal_significant: 
+            pairwise_results = stat_res["mann_whitney"]
+            significant_pair = pairwise_results[pairwise_results["p_value"] < 0.05] 
+
+        data_trimmed = self._trim_extremes_iqr(data, value_col=metric, k=1.5, group_cols=("laser_cond", hue))
+        print(f"\nNumber of removed outliers : {len(data) - len(data_trimmed)}")
+
+        hue_order = list(hue_palette.keys())
+
+        fig, ax = plt.subplots(figsize=[15,9]) #figsize=[10,5]
+
+        sns.violinplot(
+            data=data_trimmed,
+            x="laser_cond",
+            y=metric,
+            hue=hue,
+            split=True,
+            inner="quart",
+            order=order, hue_order=hue_order,
+            gap= .1,
+            palette=hue_palette,
+        )
+
+        print("strip=", strip)
+        if strip : 
+            sns.stripplot(
+                data=data_trimmed,
+                x="laser_cond",
+                y=metric, 
+                hue=hue, hue_order=hue_order,
+                marker="X",
+                size=3, legend=False,
+                alpha=0.7,
+                palette=darken_palette(hue_palette), 
+                dodge=True,  # to split like the violin
+            )
+
+        # --------------------------- display counting --------------------------
+
+        count = (data
+                .groupby(["laser_cond", hue])
+                .size()
+                .reset_index(name="N")
+                )
+        print(count)
+        
+        # Get category positions
+        x_positions = {cond: i for i, cond in enumerate(order)}
+
+        # Small horizontal offset for split violins
+        offset = 0.15
+        ymin = data_trimmed[metric].min()
+
+        for _, row in count.iterrows():
+            cond = row["laser_cond"]
+            hue_name = row[hue]
+            N = row["N"]
+
+            x = x_positions[cond]
+
+            ax.text(
+                x+offset if hue_name == hue_order[0] else x-offset,
+                ymin,
+                f"{N}",
+                ha="center",
+                va="bottom",
+                color=darken_palette(hue_palette)[hue_name],
+                fontsize=10,
+                fontweight="bold"
+            )
+
+        if kruskal_significant:
+            self._add_stat_annotations(ax, data_trimmed, metric, pairwise_results, order, 
+                                       hue, hue_order)
+
+        fig.suptitle(f"{metric} distribution - n trial = {len(data)}")
+        fig.savefig(save_as)

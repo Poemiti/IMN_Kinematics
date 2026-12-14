@@ -46,10 +46,12 @@ class Trajectory:
 
     ############## Compute some metrics ###################
 
-    def crop_xy(self, start: float, end: float, coords: pd.DataFrame = None) -> pd.DataFrame :  
+    def crop_xy(self, coords: pd.DataFrame = None, start: float = None, end: float = None) -> pd.DataFrame :  
         """Crop coordinates from [start : end]"""
         if coords is None:
             coords = self.coords
+        if start is None : start = 0
+        if end is None : end = len(coords)
 
         return coords.loc[
             (coords["t"] >= start) &
@@ -185,7 +187,7 @@ class Trajectory:
         return coords.loc[distances.idxmin(), "t"]
     
 
-    def tortuosity_from_obj(self, coords, obj_coords, time_pad_off):
+    def tortuosity_from_obj(self, coords: pd.DataFrame, obj_coords: tuple[int, int], time_pad_off):
         """Path length to get to the lever / straight-line distance from pad off to lever.""" 
         # crop at pad off to skip beginning
         pad_off_coords = coords.loc[coords["t"] >= time_pad_off].reset_index(drop=True)

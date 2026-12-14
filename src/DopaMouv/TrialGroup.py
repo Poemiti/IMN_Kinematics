@@ -2,7 +2,7 @@
 
 
 from src.Base.TrialGroup import TrialGroup as BaseTrialGroup
-from src.BetaMouv.Statistics import Statistics
+from .Statistics import Statistics
 
 from .Trial import Trial
 from .Trajectory import TrajectoryDLC, DLCTracking
@@ -15,11 +15,29 @@ from tqdm import tqdm
 import numpy as np 
 from pathlib import Path
 from datetime import datetime
+import src.utils as u
 
+cfg = u.load_config("./config/DopaMouv/project_info.yaml")
+BODYPARTS_TO_USE = cfg["bodyparts"]
+
+LASER_STATE_PALETTE = {
+    "LaserOff" :"slategray",
+    "LaserOn" : "tomato"
+}
+LASER_STATE_HATCH = {          
+    "LaserOff": "oo",
+    "LaserOn": "",
+}
+LASER_STATE_DASH = {
+    "LaserOff" : (4,2),
+    "LaserOn" : ""
+}
 
 class TrialGroup(BaseTrialGroup): 
 
     trial_cls = Trial
+    stat_cls = Statistics
+
 
     def __init__(self, filenames, condition):
         super().__init__(filenames, condition)
@@ -27,6 +45,20 @@ class TrialGroup(BaseTrialGroup):
         self.crop_laser_period = False
 
 
+    def load_valid_tracking(self, trial, bodyparts, only_valid=True): 
+        tracking = DLCTracking(path=trial.clean_pred_path,
+                                view=trial.camera_view, 
+                                bodyparts_to_use=bodyparts,
+                                time_pad_off=trial.time_pad_off,
+                                cm_per_pixel=trial.cm_per_pixel,
+                                status=trial.trajs_success, 
+                                outcomes=trial.tracking_success)
+
+        if not tracking.is_valid(): 
+            return None
+        return tracking.load(only_valid=only_valid)
+
+    
     def clean_df(self, df: pd.DataFrame) -> pd.DataFrame: 
         """Check 'crop_laser_period' flag
         crop_laser_period : crop trial timeseries around the laser period 
@@ -69,14 +101,13 @@ class TrialGroup(BaseTrialGroup):
             if not trial.is_valid() :
                 continue
 
-            bodyparts = list(trial.trajs_success.keys())
-            traj_set = self.load_valid_tracking(trial, bodyparts, True)
+            traj_set = self.load_valid_tracking(trial, BODYPARTS_TO_USE, False)
 
             if traj_set is None: # = no valid trajectories
                 continue
 
             per_bp = {}
-            for bp in traj_set: 
+            for bp in BODYPARTS_TO_USE: 
                 traj: TrajectoryDLC = traj_set[bp]
                 df = traj._apply_shift(trial.camera_shift) # shift in pixel
                 df = traj._array_to_scaled_cartesian(df)  # put to cm and cartesian plane
@@ -116,21 +147,19 @@ class TrialGroup(BaseTrialGroup):
             if not trial.is_valid() or trial.time_pad_off is None:
                 continue
 
-            bodyparts = list(trial.trajectories.keys())
-            traj_set = self.load_valid_tracking(trial, bodyparts)
+            traj_set = self.load_valid_tracking(trial, BODYPARTS_TO_USE, False)
 
             if traj_set is None: # = no valid trajectories
                 continue
 
             per_bp = {}
-            for bp in traj_set: 
+            for bp in BODYPARTS_TO_USE: 
                 traj: TrajectoryDLC = traj_set[bp]
-                d: dict[str, float] = traj.compute_scalar_metrics()
-                
-                if self.crop_laser_period:
-                    traj = traj.crop_xy(trial.time_pad_off - 0.1, trial.time_pad_off + 0.4)  # adapt to your API
-                
-                per_bp[bp] = pd.DataFrame([d]) 
+                df = traj._apply_shift(trial.camera_shift) # shift in pixel
+                df = traj._array_to_scaled_cartesian(df)  # put to cm and cartesian plane
+                df: dict[str, float] = traj.compute_scalar_metrics(df)
+
+                per_bp[bp] = pd.DataFrame([df]) 
 
             meta = pd.DataFrame({("trial", col): [val] for col, val in trial.identity().items()})
             metrics = pd.concat(per_bp, axis=1)
@@ -158,3 +187,24 @@ class TrialGroup(BaseTrialGroup):
     def tracking_success_rate(self, save_as, show: bool = False): 
         return self._countplot_success_rate(self.tracking_success_df(), None, save_as, show)
 
+    def plot_tendency_metrics(self, value , save_as, bodypart: str = "finger_3", show_units: bool=False, show_beha: str = "spatial_behavior"): 
+        data = self.kinematics_df()
+        data = self.extract_bodypart_data(data, bodypart)
+        return self._lineplot_tendency(data=data, save_as=save_as, 
+                                    x='relative_t', y=value, 
+                                    hue="laser_state", hue_palette=LASER_STATE_PALETTE, hue_dashes=LASER_STATE_DASH,
+                                    row="pulse_type", col="task",
+                                    show_units=show_units,
+                                    title=f"{value} over time\n bodypart= {bodypart}, n trials: {len(data.groupby('name'))}",)
+
+    def violin_statistic(self, comparisons, metric, save_as, 
+                         bodypart = "finger_3", strip = True, 
+                         condition_name = "task", 
+                         order = ["Conti_LaserOff", "Beta_LaserOff", "Conti_LaserOn", "Beta_LaserOn"], 
+                         merge_Off = False, 
+                         hue="pulse_type", hue_palette = None):
+        
+        return super().violin_statistic(comparisons, metric, 
+                                        save_as, bodypart, strip, 
+                                        condition_name, order, 
+                                        merge_Off, hue, hue_palette)
